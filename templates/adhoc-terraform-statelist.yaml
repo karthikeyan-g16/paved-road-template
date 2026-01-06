@@ -1,0 +1,79 @@
+## This template is for reference only and should not be used directly
+parameters:
+  - name: cloudProvider
+    type: string
+    default: azure
+    values:
+      - azure
+      - gcp
+  - name: serviceConnection
+    type: string
+  - name: subscriptionId
+    type: string
+    default: ''
+  - name: environmentName
+    type: string
+  - name: terraformVersion
+    type: string
+    default: "1.14.0"
+  - name: artifactName
+    type: string
+    default: pavedRoadArtifact
+  - name: sourceDir
+    type: string
+  - name: insertProviders
+    type: boolean
+    default: true
+  - name: additionalArguments
+    type: string
+    default: " "
+  - name: buildTags
+    displayName: Build Tags
+    type: string
+    default: " "
+  - name: environment
+    type: string
+    default: nonprod
+    values:
+      - nonprod
+      - prod
+
+stages:
+
+  - ${{ if or(and(eq(parameters.environment, 'nonprod'), ne(parameters.buildTags, ' ')), eq(parameters.environment, 'prod')) }}:
+      - template: stages/build-tags-stage.yaml
+        parameters:
+          buildTags: ${{ parameters.buildTags }}
+          environment: ${{ parameters.environment }}
+          dependsOn: []
+  - template: stages/terraform-init.yaml
+    parameters:
+      serviceConnection: ${{ parameters.serviceConnection }}
+      sourceDir: ${{ parameters.sourceDir }}
+      terraformVersion: ${{ parameters.terraformVersion }}
+      artifactName: ${{ parameters.artifactName }}
+      environmentName: ${{ parameters.environmentName }}
+      insertProviders: ${{ parameters.insertProviders }}
+      cloudProvider: ${{ parameters.cloudProvider }}
+      subscriptionId: ${{ parameters.subscriptionId }}
+      ${{ if eq(parameters.environment, 'nonprod') }}:
+        agentPool: CDaaSLinuxCloudNP
+      ${{ else }}:
+        agentPool: CDaaSLinuxCloudP
+      dependsOn:
+      - ${{ if or(and(eq(parameters.environment, 'nonprod'), ne(parameters.buildTags, ' ')), eq(parameters.environment, 'prod')) }}:
+        - ApplybuildTags
+
+  - template: stages/terraform-statelist.yaml
+    parameters:
+      serviceConnection: ${{ parameters.serviceConnection }}
+      environmentName: ${{ parameters.environmentName }}
+      additionalArguments: ${{ parameters.additionalArguments }}
+      terraformVersion: ${{ parameters.terraformVersion }}
+      artifactName: ${{ parameters.artifactName }}
+      ${{ if eq(parameters.environment, 'nonprod') }}:
+        agentPool: CDaaSLinuxCloudNP
+      ${{ else }}:
+        agentPool: CDaaSLinuxCloudP
+      dependsOn:
+        - init_terraform_${{ replace(lower(parameters.environmentName), '-', '_') }}

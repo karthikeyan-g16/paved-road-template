@@ -1,0 +1,9 @@
+variables:
+  - name: packageFeed
+    value: P23042-paved-roads-servicemesh
+  - name: sourceBuildACR
+    value: P23042-Azure-ACR-read
+  - name: imageRepositoryExternalDns
+    value: p23042azure.azurecr.io/external-dns/external-dns
+  - name: imageRepositorySniRouter
+    value: p23042azure.azurecr.io/sni-router/sni-router

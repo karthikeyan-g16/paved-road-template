@@ -1,0 +1,74 @@
+parameters:
+  - name: kubeCommmands
+    type: object
+    displayName: The kubectl commands to run
+    default:
+      - kubectl get namespaces
+  - name: agent
+    type: string
+    displayName: Agent Pool
+    default: CDaaSLinuxCloudP
+    values:
+      - CDaaSLinuxCloudP
+      - CDaaSLinuxCloudNP
+  - name: oidcServiceConnection
+    type: string
+    displayName: OIDC Service Connection (P12345-Federated-Prod)
+  - name: subscriptionId
+    type: string
+    displayName: Subscription Id
+  - name: resourceGroup
+    type: string
+    displayName: Resource Group Name
+  - name: aksClusterName
+    type: string
+    displayName: AKS Cluster Name
+  - name: buildTags
+    displayName: Build Tags
+    type: string
+    default: ' '
+  - name: environment
+    displayName: Environment
+    type: string
+    default: nonprod
+    values:
+      - nonprod
+      - prod
+
+stages:
+  - ${{ if or(and(eq(parameters.environment, 'nonprod'), ne(parameters.buildTags, ' ')), eq(parameters.environment, 'prod')) }}:
+    - template: stages/build-tags-stage.yaml
+      parameters:
+        buildTags: ${{ parameters.buildTags }}
+        environment: ${{ parameters.environment }}
+        dependsOn: []
+
+  - stage: run_commands
+    displayName: Run kubectl command
+    jobs:
+      - job: run_kube_commands
+        displayName: Run kubectl Command
+        pool: ${{ parameters.agent }}
+        steps:
+          - checkout: none
+          - ${{ each cmd in parameters.kubeCommmands }}:
+            - task: AzureCLI@2
+              displayName: Run Command
+              inputs:
+                visibleAzLogin: false
+                azuresubscription: ${{ parameters.oidcServiceConnection }}
+                scriptType: "bash"
+                scriptLocation: "inlineScript"
+                addSpnToEnvironment: true
+                inlineScript: |
+                  #!/bin/bash -x
+                  az account set --subscription "${{ parameters.subscriptionId }}"
+
+                  echo "Getting AKS Credentials..."
+                  az aks get-credentials --resource-group "${{ parameters.resourceGroup }}" --name "${{ parameters.aksClusterName }}" --overwrite-existing
+
+                  echo "Executing kubelogin..."
+                  kubelogin convert-kubeconfig -l azurecli
+
+                  echo "Executing command: '${{ cmd }}'"
+                  ${{ cmd }}

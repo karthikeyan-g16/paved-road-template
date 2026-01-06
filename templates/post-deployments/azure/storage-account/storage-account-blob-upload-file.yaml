@@ -1,0 +1,56 @@
+parameters:
+  - name: serviceConnection
+    type: string
+    displayName: Azure Service Connection
+  - name: subscriptionId
+    type: string
+    displayName: Subscription ID
+  - name: storageAccountName
+    type: string
+    displayName: Storage Account Name
+  - name: containerName
+    type: string
+    displayName: Blob Container Name
+  - name: pathToFile
+    type: string
+    displayName: Path to File
+    default: $(System.DefaultWorkingDirectory)/filename.txt
+  - name: fileNameInContainer
+    type: string
+    displayName: File Name in Container
+    default: filename.txt
+
+steps:
+  - task: AzureCLI@2
+    name: upload_files_to_containe
+    displayName: "Upload files to container01"
+    condition: always()
+    inputs:
+      visibleAzLogin: false
+      azureSubscription: ${{ parameters.serviceConnection }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      addSpnToEnvironment: true
+      inlineScript: |
+        #!/bin/bash
+        set -e
+        export no_proxy="blob.core.windows.net,dfs.core.windows.net,privatelink.blob.core.windows.net"
+        az account set --subscription "${{ parameters.subscriptionId }}"
+
+        echo "Start storage blob upload on the storage account"
+        az storage blob upload \
+          --account-name ${{ parameters.storageAccountName }} \
+          --container-name ${{ parameters.containerName }} \
+          --name ${{ parameters.fileNameInContainer }} \
+          --file ${{ parameters.pathToFile }} \
+          --auth-mode login \
+          --overwrite true
+        echo "Finished storage blob upload on the storage account"
+
+        echo "Validating uploaded file"
+        az storage blob list \
+          --account-name ${{ parameters.storageAccountName }} \
+          --container-name ${{ parameters.containerName }} \
+          --output table \
+          --auth-mode login
+        echo "Validation completed"

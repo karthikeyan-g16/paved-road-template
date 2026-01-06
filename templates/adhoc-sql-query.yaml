@@ -1,0 +1,89 @@
+parameters:
+  - name: cloudProvider
+    type: string
+    default: "azure"
+    values:
+      - "azure"
+      - "gcp"
+  - name: instanceName
+    type: string
+    displayName: The name of the SQL instance to run the query against
+  - name: databaseName
+    type: string
+    default: "pg1"
+    displayName: The name of the database to run the query against
+  - name: databaseUser
+    type: string
+    displayName: The database user to connect as (for gcp this is the IAM service account email)
+  - name: sqlQuery
+    type: string
+    displayName: The SQL query to run
+  - name: oidcServiceConnection
+    type: string
+    default: "P17031-Federated-NonProd"
+    displayName: OIDC Service Connection
+  - name: projectId
+    type: string
+    displayName: GCP Project ID for where the SQL instance is located
+    default: " "
+  - name: wifPool
+    type: string
+    default: "cdaas-managed-ids-nonprod"
+  - name: wifProvider
+    type: string
+    default: "ing-one"
+
+stages:
+
+  - stage: run_sql_command
+    displayName: Run SQL command
+    jobs:
+      - job: run_sql_command
+        displayName: Run SQL Command
+        pool: CDaaSLinuxCloudNP
+        steps:
+          - checkout: none
+          - ${{ if eq(parameters.cloudProvider, 'gcp') }}:
+            - template: stages/tasks/exchange-gcp-creds.yaml
+              parameters:
+                serviceConnection: ${{ parameters.oidcServiceConnection }}
+                wifPool: ${{ parameters.wifPool}}
+                wifProvider: ${{ parameters.wifProvider }}
+                serviceAccount: ${{ parameters.databaseUser }}
+          - task: AzureCLI@2
+            displayName: Get PGPASSWORD
+            name: getPassword
+            ${{ if eq(parameters.cloudProvider, 'gcp') }}:
+              env:
+                GOOGLE_OAUTH_ACCESS_TOKEN: $(GOOGLE_OAUTH_ACCESS_TOKEN)
+                CLOUDSDK_AUTH_ACCESS_TOKEN: $(CLOUDSDK_AUTH_ACCESS_TOKEN)
+            inputs:
+              visibleAzLogin: false
+              azureSubscription: ${{ parameters.oidcServiceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              inlineScript: |
+                #!/bin/bash
+                set -e
+                if [[ "${{ parameters.cloudProvider }}" == "azure" ]]; then
+                  PGPASSWORD=$(az account get-access-token --resource-type oss-rdbms --output tsv --query accessToken)
+                  DATABASE_SERVER_FQDN="${{ parameters.instanceName }}.postgres.database.azure.com"
+                  echo "##vso[task.setvariable variable=databaseServer;]$DATABASE_SERVER_FQDN"
+                elif [[ "${{ parameters.cloudProvider }}" == "gcp" ]]; then
+                  PGPASSWORD=$(gcloud sql generate-login-token)
+                  gcloud config set project ${{ parameters.projectId }}
+                  DATABASE_SERVER_PSC_ENDPOINT=$(gcloud compute forwarding-rules list  --filter=$(gcloud sql instances describe ${{ parameters.instanceName }} --format="value(pscServiceAttachmentLink)") --format="value(IP_ADDRESS)")
+                  echo "##vso[task.setvariable variable=databaseServer;]$DATABASE_SERVER_PSC_ENDPOINT"
+                fi
+                echo "##vso[task.setvariable variable=pgPassword;issecret=true]$PGPASSWORD"
+          - template: stages/tasks/postgresql-query.yaml
+            parameters:
+              databaseServer: $(databaseServer)
+              databaseName: ${{ parameters.databaseName }}
+              ${{ if eq(parameters.cloudProvider, 'gcp') }}:
+                databaseUser: ${{ replace(parameters.databaseUser, '.gserviceaccount.com', '') }}
+              ${{ if ne(parameters.cloudProvider, 'gcp') }}:
+                databaseUser: ${{ parameters.databaseUser }}
+              databasePassword: $(pgPassword)
+              sqlQuery: ${{ parameters.sqlQuery }}

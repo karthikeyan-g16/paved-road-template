@@ -1,0 +1,41 @@
+parameters:
+  - name: dependsOn
+    type: object
+    default: []
+  - name: condition
+    type: string
+    default: succeeded()
+  - name: environmentName
+    type: string
+  - name: jobName
+    type: string
+  - name: steplist
+    type: stepList
+  - name: agentPool
+    type: string
+  - name: deploymentName
+    type: string
+    default: ""
+  - name: timeoutInMinutes
+    type: number
+    default: 60
+  - name: stageIdentifier
+    displayName: "Stage Identifier"
+    type: string
+    default: ""
+
+jobs:
+  - deployment: ${{ parameters.deploymentName }}
+    displayName: ${{ parameters.jobName }}
+    timeoutInMinutes: ${{ parameters.timeoutInMinutes }}
+    dependsOn: ${{ parameters.dependsOn }}
+    condition: ${{ parameters.condition }}
+    pool: ${{ parameters.agentPool }}
+    variables:
+      clientId: $[ stageDependencies.download_keyvault_secrets_${{ replace(lower(parameters.environmentName), '-', '_') }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}.download_keyvault_secrets_job.outputs['expose_credentials_task.clientId'] ]
+      clientSecret: $[ stageDependencies.download_keyvault_secrets_${{ replace(lower(parameters.environmentName), '-', '_') }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}.download_keyvault_secrets_job.outputs['expose_credentials_task.clientSecret'] ]
+    environment: ${{ parameters.environmentName }}
+    strategy:
+      runOnce:
+        deploy:
+          steps: ${{ parameters.stepList }}

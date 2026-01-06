@@ -1,0 +1,73 @@
+parameters:
+  - name: serviceConnection
+    type: string
+  - name: subscriptionId
+    type: string
+  - name: sqlserverName
+    type: string
+  - name: sqlQuery
+    type: string
+  - name: dbName
+    displayName: DB Name
+    type: string
+  - name: dependsOn
+    type: object
+    default: []
+  - name: agentPool
+    displayName: Agent Pool
+    type: string
+    default: CDaaSLinuxCloudNP
+    values:
+      - CDaaSLinuxCloudNP
+      - CDaaSLinuxCloudP
+      - LinuxVNextCloudNP
+
+stages:
+  - stage: query_sql
+    displayName: "Query SQL DB"
+    dependsOn: ${{ parameters.dependsOn }}
+    jobs:
+      - job: setup
+        displayName: Package SQLCMD
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: PowerShell@2
+            inputs:
+              targetType: "inline"
+              pwsh: true
+              script: |
+                Save-Module -Name SqlServer -Path $(Build.ArtifactStagingDirectory)
+                Get-ChildItem -Path $(Build.ArtifactStagingDirectory)
+          - publish: $(Build.ArtifactStagingDirectory)
+            artifact: sqlcmd-$(System.StageName)
+
+      - job: run_sql_query
+        displayName: "Run SQL Query"
+        dependsOn: setup
+        pool: ${{ parameters.agentPool }}
+        steps:
+          - download: current
+            artifact: sqlcmd-$(System.StageName)
+          - task: AzureCLI@2
+            displayName: "Run SQL Query"
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              scriptType: pscore
+              scriptLocation: inlineScript
+              visibleAzLogin: false
+              inlineScript: |
+                az account set --subscription "${{ parameters.subscriptionId }}"
+
+                Write-Host "Import module"
+                Import-Module -Name "$(Pipeline.Workspace)/sqlcmd-$(System.StageName)/SqlServer"
+
+                Write-Host "Generate Access Token"
+                $token=$(az account get-access-token --resource https://database.windows.net/ --query accessToken -o tsv)
+
+                Write-Host "Running Query: ${{ parameters.sqlQuery }}"
+                Invoke-SqlCmd -ServerInstance "${{ parameters.sqlserverName }}.database.windows.net" `
+                              -Database "${{ parameters.dbName }}" `
+                              -AccessToken "$token" `
+                              -Query "${{ parameters.sqlQuery }}" `
+                              -OutputSqlErrors $true

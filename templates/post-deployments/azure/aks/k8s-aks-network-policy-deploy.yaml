@@ -1,0 +1,107 @@
+parameters:
+  - name: serviceConnection
+    type: string
+  - name: subscriptionId
+    type: string
+  - name: aksRg
+    type: string
+  - name: aksName
+    type: string
+  - name: manifest
+    type: string
+  - name: arguments
+    type: string
+    default: " "
+
+stages:
+  - stage: verify_svc_role_type_stage
+    displayName: "Verify if SVC Role is Azure Kubernetes Service RBAC Cluster Admin Stage"
+    jobs:
+      - job: verify_svc_role_type_job
+        displayName: "Verify if SVC Role is Azure Kubernetes Service RBAC Cluster Admin Job"
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: AzureCLI@2
+            name: verify_svc_role_type_task
+            displayName: "Verify if SVC Role is Azure Kubernetes Service RBAC Cluster Admin Task"
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              visibleAzLogin: false
+              inlineScript: |
+                # Set Subscription
+                az account set --subscription "${{ parameters.subscriptionId }}"
+
+                #!/bin/bash -x
+                if (az role assignment list --assignee $servicePrincipalId --all | grep -q '"roleDefinitionName": "Azure Kubernetes Service RBAC Cluster Admin"'); then
+                  echo "##vso[task.setvariable variable=isClusterOwner;isOutput=true]TRUE"
+                  echo "Service Connection Used has Azure Kubernetes Service RBAC Cluster Admin Role"
+                else
+                  echo "##vso[task.setvariable variable=isClusterOwner;isOutput=true]FALSE"
+                  echo "Service Connection Used is NOT Azure Kubernetes Service RBAC Cluster Admin. Ending session...."
+                  echo "##vso[task.logissue type=error]AKS Paved Road Testing FAIL..."
+                  exit 1;
+                fi
+      - job: verify_manifest_kind_job
+        displayName: "Verify Manifest Kind"
+        dependsOn: [verify_svc_role_type_job]
+        condition: eq(dependencies.verify_svc_role_type_job.outputs['verify_svc_role_type_task.isClusterOwner'], 'TRUE')
+        pool: CDaaSLinuxCloudNP
+        steps:
+          - task: AzureCLI@2
+            name: verify_manifest_kind_task
+            displayName: "Verify if Manifest Kind is NetworkPolicy"
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              visibleAzLogin: false
+              inlineScript: |
+                # Set Subscription
+                az account set --subscription "${{ parameters.subscriptionId }}"
+
+                #!/bin/bash -x
+                isKindNetworkPolicy=$(yq '.kind == "NetworkPolicy"' ${{ parameters.manifest }})
+                if [[ $(echo $isKindNetworkPolicy) == *"false"* ]]; then
+                  echo "##vso[task.setvariable variable=isNetworkPolicy;isOutput=true]FALSE"
+                  echo "Manifest contains kind that is NOT NetworkPolicy. Ending session...."
+                  echo "##vso[task.logissue type=error]AKS Paved Road Testing FAIL..."
+                  exit 1;
+                else
+                  echo "##vso[task.setvariable variable=isNetworkPolicy;isOutput=true]TRUE"
+                  echo "All manifest kinds are NetworkPolicy"
+                fi
+      - job: deploy_network_policy_job
+        displayName: "Deploy Network Policy Job"
+        dependsOn:
+          - verify_svc_role_type_job
+          - verify_manifest_kind_job
+        condition: |
+          and
+            (
+              eq(dependencies.verify_svc_role_type_job.outputs['verify_svc_role_type_task.isClusterOwner'], 'TRUE'),
+              eq(dependencies.verify_manifest_kind_job.outputs['verify_manifest_kind_task.isNetworkPolicy'], 'TRUE')
+            )
+        pool: CDaaSLinuxCloudNP
+        steps:
+          - task: AzureCLI@2
+            name: deploy_network_policy_task
+            displayName: "Deploy Network Policy Task"
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              visibleAzLogin: false
+              inlineScript: |
+                # Set Subscription
+                az account set --subscription "${{ parameters.subscriptionId }}"
+
+                #!/bin/bash -x
+                az aks get-credentials --resource-group ${{ parameters.aksRg }} --name ${{ parameters.aksName }}
+                export KUBECONFIG=/root/.kube/config
+                kubelogin convert-kubeconfig -l azurecli
+                kubectl apply -f ${{ parameters.manifest }} ${{ parameters.arguments }}

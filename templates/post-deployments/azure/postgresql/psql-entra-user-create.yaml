@@ -1,0 +1,118 @@
+parameters:
+  - name: serviceConnection
+    type: string
+  - name: agentPool
+    displayName: Agent Pool
+    type: string
+    default: CDaaSLinuxCloudNP
+    values:
+      - CDaaSLinuxCloudNP
+      - CDaaSLinuxCloudP
+      - LinuxVNextCloudNP
+  - name: subscriptionId
+    type: string
+  - name: servicePrincipal
+    displayName: Service Principal setup during db creation (default is psqlEntraAdmin)
+    type: string
+    default: psqlEntraAdmin
+  - name: entraUser
+    displayName: Entra User (can be User, Group, Managed Identity or SP)
+    type: string
+  - name: postgresqlHost
+    type: string
+    displayName: PostgreSQL Host
+  - name: dbName
+    type: string
+    displayName: Database Name
+  - name: role
+    type: string
+    values:
+      - readonly
+      - readwrite
+    default: readonly
+    displayName: Role Access
+  - name: schema
+    type: object
+    displayName: "Schema(s)"
+
+stages:
+  - stage: create_entra_user
+    displayName: "Create User and Grant Role"
+    jobs:
+      - job: create_entra_user
+        displayName: "Create PostgreSQL Entra User"
+        pool: ${{ parameters.agentPool }}
+        steps:
+          - ${{ each schema in parameters.schema }}:
+            - task: AzureCLI@2
+              name: create_entra_user_${{ replace(lower(schema),' ', '') }}
+              displayName: "Create Entra User and Grant Role"
+              inputs:
+                azureSubscription: ${{ parameters.serviceConnection }}
+                scriptType: bash
+                scriptLocation: inlineScript
+                addSpnToEnvironment: true
+                visibleAzLogin: false
+                inlineScript: |
+                  #!/bin/bash
+                  set -e
+
+                  # Set Subscription
+                  az account set --subscription "${{ parameters.subscriptionId }}"
+
+                  # Check PostgreSQL version
+                  echo "Check PostgreSQL version..."
+                  psql --version
+
+                  # Set Environment Variables
+                  export PGHOST=${{ parameters.postgresqlHost }}
+                  export PGDATABASE=postgres
+                  export PGUSERDATABASE=${{ parameters.dbName }}
+                  export PGUSER=${{ parameters.servicePrincipal }}
+                  export PGPASSWORD=$(az account get-access-token --resource-type oss-rdbms --output tsv --query accessToken)
+
+                  echo "Connecting and creating PostgreSQL Entra User..."
+                  query="select * from pgaadauth_create_principal('${{ parameters.entraUser }}', false, false);"
+                  psql -h $PGHOST -d $PGDATABASE -U $PGUSER -c "$query" || true
+
+                  # Grant access
+                  if [ "${{ parameters.role }}" == "readonly" ]; then
+                    echo "Granting readonly role to PostgreSQL Entra User ${{ parameters.entraUser }}"
+                    psql -d $PGUSERDATABASE -c "GRANT CONNECT ON DATABASE $PGUSERDATABASE TO \"${{ parameters.entraUser }}\";"
+                    psql -d $PGUSERDATABASE -c "GRANT USAGE ON SCHEMA ${{ schema }} TO \"${{ parameters.entraUser }}\";"
+                    psql -d $PGUSERDATABASE -c "GRANT SELECT ON ALL TABLES IN SCHEMA ${{ schema }} TO \"${{ parameters.entraUser }}\";"
+                    psql -d $PGUSERDATABASE -c "GRANT SELECT ON ALL SEQUENCES IN SCHEMA ${{ schema }} TO \"${{ parameters.entraUser }}\";"
+                    psql -d $PGUSERDATABASE -c "ALTER DEFAULT PRIVILEGES IN SCHEMA ${{ schema }} GRANT SELECT ON TABLES TO \"${{ parameters.entraUser }}\";"
+                    psql -d $PGUSERDATABASE -c "ALTER DEFAULT PRIVILEGES IN SCHEMA ${{ schema }} GRANT SELECT ON SEQUENCES TO \"${{ parameters.entraUser }}\";"
+                    echo "PostgreSQL Entra User with read-only role created successfully"
+                  elif [ "${{ parameters.role }}" == "readwrite" ]; then
+                    echo "Granting readwrite role to PostgreSQL Entra User ${{ parameters.entraUser }}"
+                    psql -d $PGUSERDATABASE -c "GRANT CONNECT ON DATABASE $PGUSERDATABASE TO \"${{ parameters.entraUser }}\";"
+                    psql -d $PGUSERDATABASE -c "GRANT USAGE, CREATE ON SCHEMA ${{ schema }} TO \"${{ parameters.entraUser }}\";"
+                    psql -d $PGUSERDATABASE -c "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${{ schema }} TO \"${{ parameters.entraUser }}\";"
+                    psql -d $PGUSERDATABASE -c "ALTER DEFAULT PRIVILEGES IN SCHEMA ${{ schema }} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO \"${{ parameters.entraUser }}\";"
+                    psql -d $PGUSERDATABASE -c "GRANT USAGE ON ALL SEQUENCES IN SCHEMA ${{ schema }} TO \"${{ parameters.entraUser }}\";"
+                    psql -d $PGUSERDATABASE -c "ALTER DEFAULT PRIVILEGES IN SCHEMA ${{ schema }} GRANT USAGE ON SEQUENCES TO \"${{ parameters.entraUser }}\";"
+                    echo "PostgreSQL Entra User with readwrite role created successfully"
+                  fi
+
+                  echo "List Roles"
+                  query="select * from pgaadauth_list_principals(false);"
+                  psql -h $PGHOST -d $PGDATABASE -U $PGUSER -c "$query" || true
+
+                  #check schema privilege
+                  echo "Showing Access Privileges for Schema...."
+                  psql -d $PGUSERDATABASE -c "\dn+";
+
+                  echo "Showing Access Privileges for Database...."
+                  psql -d $PGUSERDATABASE -c "\l";
+
+                  echo "Showing Access Privileges for Table"
+                  psql -d $PGUSERDATABASE -c "\dp";
+
+                  echo "Do unset"
+                  unset PGHOST
+                  unset PGDATABASE
+                  unset PGUSERDATABASE
+                  unset PGUSER
+                  unset PGPASSWORD

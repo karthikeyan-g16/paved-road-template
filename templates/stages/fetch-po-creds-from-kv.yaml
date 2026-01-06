@@ -1,0 +1,43 @@
+parameters:
+  - name: serviceConnection
+    type: string
+  - name: keyVaultName
+    type: string
+    default: ""
+  - name: environmentName
+    type: string
+  - name: dependsOn
+    type: object
+    default: []
+  - name: stageIdentifier
+    displayName: "Stage Identifier"
+    type: string
+    default: ""
+
+stages:
+  - stage: download_keyvault_secrets_${{ replace(lower(parameters.environmentName), '-', '_') }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}
+    displayName: "Fetch Secrets from KeyVault ${{ parameters.environmentName }} ${{ parameters.stageIdentifier }}"
+    dependsOn: ${{ parameters.dependsOn }}
+    jobs:
+      - job: download_keyvault_secrets_job
+        pool:
+          vmImage: ubuntu-latest
+        displayName: "Download KeyVault Secrets"
+        steps:
+          - task: AzureKeyVault@2
+            condition: ne('${{ parameters.keyVaultName }}', '')
+            inputs:
+              connectedServiceName: ${{ parameters.serviceConnection }}
+              keyVaultName: ${{ parameters.keyVaultName }}
+              secretsFilter: "*"
+              runAsPreJob: true
+          - task: CmdLine@2
+            name: expose_credentials_task
+            displayName: "Share variables between jobs"
+            inputs:
+              script: |
+                echo ------------------Exposing Variables Between Jobs--------------
+                echo "##vso[task.setvariable variable=clientId;isOutput=true;isSecret=true]$(PavedRoadPurposeClientId)"
+                echo "##vso[task.setvariable variable=clientSecret;isOutput=true;isSecret=true]$(PavedRoadPurposeClientSecret)"
+                echo "##vso[task.setvariable variable=infraCostApiKey;isOutput=true;isSecret=true]$(InfraCostApiKey)"
+                echo ------------------Done Exposing Variables Between Jobs--------------

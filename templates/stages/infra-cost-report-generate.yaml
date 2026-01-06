@@ -1,0 +1,50 @@
+parameters:
+  - name: sourceDir
+    type: string
+  - name: variableFile
+    type: string
+    default: ""
+  - name: environmentName
+    type: string
+  - name: stageIdentifier
+    displayName: "Stage Identifier"
+    type: string
+    default: ""
+
+stages:
+  - stage: generate_infracost_${{ replace(lower(parameters.environmentName), '-', '_') }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}
+    displayName: Generate Estimated Infrastructure Cost ${{ parameters.environmentName }} ${{ parameters.stageIdentifier }}
+    dependsOn:
+      - download_keyvault_secrets_${{ replace(lower(parameters.environmentName), '-', '_') }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}
+    variables:
+      infraCostApiKey: $[ stageDependencies.download_keyvault_secrets_${{ replace(lower(parameters.environmentName), '-', '_') }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}.download_keyvault_secrets_job.outputs['expose_credentials_task.infraCostApiKey'] ]
+    jobs:
+      - job: generate_infracost_report
+        displayName: Generate Infracost Report
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: Bash@3
+            displayName: Install Infracost
+            inputs:
+              targetType: "inline"
+              script: |
+                set -e
+                echo "Download infracost"
+                curl -fsSL https://raw.githubusercontent.com/infracost/infracost/master/scripts/install.sh | sh
+          - script: |
+              echo "machine pkgs.dev.azure.com password $(System.AccessToken)" > $HOME/.netrc
+            displayName: Preparing .netrc file for authentication with Artifact Feed
+          - task: Bash@3
+            displayName: Generate Infracost Report
+            inputs:
+              targetType: "inline"
+              script: |
+                set -e
+                infracost configure set api_key $(infraCostApiKey)
+                echo "Calculate Esrtimated Cost"
+                if [ -z "${{ parameters.variableFile }}" ]; then
+                  infracost breakdown --path $(System.DefaultWorkingDirectory)/${{ parameters.sourceDir }}  --log-level info
+                else
+                  infracost breakdown --path $(System.DefaultWorkingDirectory)/${{ parameters.sourceDir }}  --log-level info --terraform-var-file $(System.DefaultWorkingDirectory)/${{ parameters.sourceDir }}/${{ parameters.variableFile }}
+                fi

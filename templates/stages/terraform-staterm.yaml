@@ -1,0 +1,89 @@
+parameters:
+  - name: serviceConnection
+    type: string
+  - name: environmentName
+    type: string
+  - name: terraformVersion
+    type: string
+    default: "1.14.0"
+  - name: artifactName
+    type: string
+    default: pavedRoadArtifact
+  - name: additionalArguments
+    type: string
+  - name: removeEverything
+    type: boolean
+    default: false
+  - name: dependsOn
+    type: object
+    default: []
+  - name: agentPool
+    displayName: Agent Pool
+    type: string
+    default: CDaaSLinuxCloudNP
+    values:
+      - CDaaSLinuxCloudNP
+      - CDaaSLinuxCloudP
+      - LinuxVNextCloudNP
+stages:
+  - stage: staterm_terraform_${{ replace(lower(parameters.environmentName), '-', '_') }}
+    displayName: Remove Terraform Resources State ${{ parameters.environmentName }}
+    ${{ if gt(length(parameters.dependsOn), 0) }}:
+      dependsOn: ${{ parameters.dependsOn }}
+    jobs:
+      - deployment:
+        environment: ${{ parameters.environmentName }}
+        pool: ${{ parameters.agentPool }}
+        displayName: Terraform StateRM on ${{ parameters.environmentName }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: DownloadPipelineArtifact@2
+                  inputs:
+                    buildType: "current"
+                    artifactName: "${{ parameters.artifactName }}"
+                    targetPath: "$(Pipeline.Workspace)/${{ parameters.artifactName}}"
+
+                - task: INGTerraformIaC@2
+                  displayName: "Install terraform"
+                  inputs:
+                    serviceConnectionType: "oidcServiceConnection"
+                    oidcServiceConnectionEndpoint: ${{ parameters.serviceConnection }}
+                    action: "Install"
+                    terraformVersion: ${{ parameters.terraformVersion }}
+
+                - ${{ if eq(parameters.removeEverything, true) }}:
+                  - task: Bash@3
+                    displayName: "Create an empty tfstate file"
+                    name: create_empty_tfstate_file
+                    inputs:
+                      targetType: "inline"
+                      script: |
+                        echo '{
+                          "version": 4,
+                          "terraform_version": "${{ parameters.terraformVersion }}",
+                          "serial": 0,
+                          "lineage": "",
+                          "outputs": {},
+                          "resources": []
+                        }' > $(Pipeline.Workspace)/terraform.tfstate
+                        echo "Terraform state file created at $(Pipeline.Workspace)/terraform.tfstate"
+                  - task: INGTerraformIaC@2
+                    displayName: "PushStateFile"
+                    inputs:
+                      action: "PushStateFile"
+                      serviceConnectionType: "oidcServiceConnection"
+                      oidcServiceConnectionEndpoint: ${{ parameters.serviceConnection }}
+                      initBundleArtifactName: ${{ parameters.artifactName }}
+                      additionalArguments: ""
+                      existingStateFilePath: "$(Pipeline.Workspace)/terraform.tfstate"
+                - ${{ else }}:
+                  - task: INGTerraformIaC@2
+                    displayName: "StateRM"
+                    inputs:
+                      action: "StateRm"
+                      serviceConnectionType: "oidcServiceConnection"
+                      oidcServiceConnectionEndpoint: ${{ parameters.serviceConnection }}
+                      initBundleArtifactName: ${{ parameters.artifactName }}
+                      additionalArguments: ${{ parameters.additionalArguments }}

@@ -1,0 +1,217 @@
+parameters:
+  - name: serviceConnection
+    type: string
+  - name: environmentName
+    type: string
+  - name: cloudProvider
+    type: string
+    default: "azure"
+    values:
+      - "azure"
+      - "gcp"
+  - name: subscriptionId
+    displayName: Subscription ID where Resources will be deployed
+    type: string
+    default: ""
+  - name: projectId
+    displayName: "Project Id"
+    type: string
+    default: ""
+  - name: wifPool
+    displayName: "WIF Pool"
+    type: string
+    default: ""
+  - name: wifProvider
+    displayName: "WIF Provider"
+    type: string
+    default: ""
+  - name: serviceAccount
+    displayName: "Service Account"
+    type: string
+    default: ""
+  - name: action
+    type: string
+    values:
+      - Apply
+      - Destroy
+    default: Apply
+  - name: sourceDir
+    type: string
+  - name: variableFile
+    type: string
+    default: ""
+  - name: additionalInitArguments
+    type: string
+    default: " "
+  - name: additionalPlanArguments
+    type: string
+    default: " "
+  - name: additionalApplyArguments
+    type: string
+    default: " "
+  - name: terraformVersion
+    type: string
+    default: "1.14.0"
+  - name: artifactName
+    type: string
+    default: "pavedRoadArtifact"
+  - name: agentPool
+    displayName: Agent Pool
+    type: string
+    default: CDaaSLinuxCloudNP
+    values:
+      - CDaaSLinuxCloudNP
+      - CDaaSLinuxCloudP
+      - LinuxVNextCloudNP
+  - name: IRGKeyVault
+    displayName: IRG Key Vault Containing 2nd Day API Credentials
+    type: string
+    default: ""
+  - name: IRGKeyVaultServiceConnection
+    displayName: Service Connection for IRG Key Vault
+    type: string
+    default: ""
+  - name: insertProviders
+    type: boolean
+    default: false
+  - name: checkForExistingResources
+    displayName: Check if any planned resource is already present in azure and automatically import them
+    type: boolean
+    default: false
+  - name: generateInfraCost
+    displayName: Generate Estimated Cost of Infrastructure to be Provisioned
+    type: boolean
+    default: false
+  - name: dependsOn
+    type: object
+    default: []
+  - name: TFPlanApproval
+    displayName: Do you want manual validation for your run?
+    type: boolean
+    default: false
+  - name: PoEmail
+    displayName: Provide product owner email who will validate the run
+    type: string
+    default: " "
+  - name: timeoutInMinutes
+    type: number
+    default: 60
+  - name: planCustomEnvVars
+    displayName: "Custom Environment Variables for Terraform Plan. E.g. env_var_name: 'value' (one key-value pair per line; leave empty if not needed)"
+    type: object
+    default: []
+  - name: applyCustomEnvVars
+    displayName: "Custom Environment Variables for Terraform Apply. E.g. env_var_name: 'value' (one key-value pair per line; leave empty if not needed)"
+    type: object
+    default: []
+  - name: stageIdentifier
+    displayName: "Stage Identifier"
+    type: string
+    default: ""
+
+stages:
+  # Get the secrets from the OnePipeline keyvault and store them as pipeline
+  # variables to be able to use them in the next stages.
+  - template: stages/fetch-po-creds-from-kv.yaml
+    parameters:
+      serviceConnection: ${{ parameters.IRGKeyVaultServiceConnection }}
+      keyVaultName: ${{ parameters.IRGKeyVault}}
+      environmentName: ${{ parameters.environmentName }}
+      dependsOn: ${{ parameters.dependsOn }}
+      stageIdentifier: ${{ parameters.stageIdentifier }}
+
+  # Init stage downloads all the providers and validates the terraform code.
+  - template: stages/terraform-init.yaml
+    parameters:
+      serviceConnection: ${{ parameters.serviceConnection }}
+      sourceDir: ${{ parameters.sourceDir }}
+      terraformVersion: ${{ parameters.terraformVersion }}
+      artifactName: ${{ parameters.artifactName }}
+      environmentName: ${{ parameters.environmentName }}
+      insertProviders: ${{ parameters.insertProviders }}
+      cloudProvider: ${{ parameters.cloudProvider }}
+      subscriptionId: ${{ parameters.subscriptionId }}
+      checkForExistingResources: ${{ parameters.checkForExistingResources }}
+      additionalInitArguments: ${{ parameters.additionalInitArguments }}
+      additionalPlanArguments: ${{ parameters.additionalPlanArguments }}
+      variableFile: ${{ parameters.variableFile }}
+      agentPool: ${{ parameters.agentPool }}
+      stageIdentifier: ${{ parameters.stageIdentifier }}
+      dependsOn:
+        - download_keyvault_secrets_${{ replace(lower(parameters.environmentName), '-', '_') }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}
+        - ${{each stage in parameters.dependsOn}}:
+          - ${{ stage }}
+
+  # Generate Infra Cost Report of Resources to be Provisioned
+  - ${{ if and(eq(parameters.generateInfraCost, true), eq(parameters.cloudProvider, 'azure')) }}:
+      - template: stages/infra-cost-report-generate.yaml
+        parameters:
+          sourceDir: ${{ parameters.sourceDir }}
+          variableFile: ${{ parameters.variableFile }}
+          environmentName: ${{ parameters.environmentName }}
+          stageIdentifier: ${{ parameters.stageIdentifier }}
+
+  # Plan Terraform
+  - ${{ if eq(parameters.TFPlanApproval, true) }}:
+      - template: stages/terraform-plan.yaml
+        parameters:
+          serviceConnection: ${{ parameters.serviceConnection }}
+          environmentName: ${{ parameters.environmentName }}
+          cloudProvider: ${{ parameters.cloudProvider }}
+          subscriptionId: ${{ parameters.subscriptionId }}
+          projectId: ${{ parameters.projectId }}
+          wifPool: ${{ parameters.wifPool }}
+          wifProvider: ${{ parameters.wifProvider }}
+          serviceAccount: ${{ parameters.serviceAccount }}
+          additionalPlanArguments: ${{ parameters.additionalPlanArguments }}
+          variableFile: "${{ parameters.variableFile }}"
+          terraformVersion: ${{ parameters.terraformVersion }}
+          artifactName: ${{ parameters.artifactName }}
+          stageIdentifier: ${{ parameters.stageIdentifier }}
+          dependsOn:
+            - init_terraform_${{ replace(lower(parameters.environmentName), '-', '_') }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}
+            - download_keyvault_secrets_${{ replace(lower(parameters.environmentName), '-', '_') }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}
+            - ${{ if and(parameters.checkForExistingResources, eq(parameters.cloudProvider, 'azure')) }}:
+              - check_for_existing_resources_${{ replace(lower(parameters.environmentName), '-', '_') }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}
+          agentPool: ${{ parameters.agentPool }}
+          action: ${{ parameters.action }}
+          planCustomEnvVars: ${{ parameters.planCustomEnvVars }}
+
+  # Manual Validation
+  - ${{ if eq(parameters.TFPlanApproval, true) }}:
+      - template: stages/terraform-plan-approval.yaml
+        parameters:
+          environmentName: ${{ parameters.environmentName }}
+          PoEmail: ${{ parameters.PoEmail }}
+          action: ${{ parameters.action }}
+          stageIdentifier: ${{ parameters.stageIdentifier }}
+
+  # Apply/Destroy resources
+  - template: stages/terraform-apply.yaml
+    parameters:
+      timeoutInMinutes: ${{ parameters.timeoutInMinutes }}
+      serviceConnection: ${{ parameters.serviceConnection }}
+      environmentName: ${{ parameters.environmentName }}
+      cloudProvider: ${{ parameters.cloudProvider }}
+      subscriptionId: ${{ parameters.subscriptionId }}
+      projectId: ${{ parameters.projectId }}
+      wifPool: ${{ parameters.wifPool }}
+      wifProvider: ${{ parameters.wifProvider }}
+      serviceAccount: ${{ parameters.serviceAccount }}
+      additionalPlanArguments: ${{ parameters.additionalPlanArguments }}
+      additionalApplyArguments: ${{ parameters.additionalApplyArguments }}
+      variableFile: "${{ parameters.variableFile }}"
+      terraformVersion: ${{ parameters.terraformVersion }}
+      artifactName: ${{ parameters.artifactName }}
+      dependsOn:
+        - init_terraform_${{ replace(lower(parameters.environmentName), '-', '_') }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}
+        - download_keyvault_secrets_${{ replace(lower(parameters.environmentName), '-', '_') }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}
+        - ${{ if and(parameters.checkForExistingResources, eq(parameters.cloudProvider, 'azure')) }}:
+          - check_for_existing_resources_${{ replace(lower(parameters.environmentName), '-', '_') }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}
+        - ${{ if eq(parameters.TFPlanApproval, true) }}:
+          - validate_terraform_${{ replace(lower(parameters.environmentName), '-', '_') }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}
+      agentPool: ${{ parameters.agentPool }}
+      action: ${{ parameters.action }}
+      planCustomEnvVars: ${{ parameters.planCustomEnvVars }}
+      applyCustomEnvVars: ${{ parameters.applyCustomEnvVars }}
+      stageIdentifier: ${{ parameters.stageIdentifier }}

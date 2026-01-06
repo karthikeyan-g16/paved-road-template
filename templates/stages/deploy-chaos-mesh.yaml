@@ -1,0 +1,361 @@
+# Pipeline to deploy Chaos Mesh on an AKS cluster.
+# This pipeline requires that:
+# - Chaos Mesh images have been already scanned.
+# - Chaos Mesh images have been pushed to an ACR created by IRG.
+parameters:
+  - name: azureDevOpsEnvironment
+    displayName: Azure Subscription Environment
+
+  - name: armServiceConnection
+    displayName: Azure Subscription Service Connection
+    type: string
+
+  - name: subscriptionId
+    displayName: Azure Subscription ID
+    type: string
+
+  - name: aksName
+    displayName: Name of the AKS cluster
+    type: string
+
+  - name: aksResourceGroup
+    displayName: Resource Group of the AKS cluster
+    type: string
+
+  # Chaos Studio Requires the namespace to be 'chaos-testing'
+  - name: k8sNamespace
+    displayName: K8s Namespace for Chaos Mesh
+    default: chaos-testing
+
+  - name: action
+    displayName: Action
+    type: string
+    default: "deploy"
+    values: ["deploy", "remove"]
+
+  - name: buildAcrWriteEndpoint
+    displayName: (IRG) ACR Write Endpoint
+    type: string
+
+  - name: buildAcrReadEndpoint
+    displayName: (IRG) ACR Read Endpoint
+    type: string
+
+  - name: runtimeAcrName
+    displayName: ACR used by AKS (runtime)
+    type: string
+
+  - name: repoName
+    displayName: Repository Name
+    type: string
+    default: nebula-common
+
+  - name: agentPool
+    displayName: OnePipeline Agent Pool
+    type: string
+    default: CDaaSLinuxCloudNP
+    values: [ CDaaSLinuxCloudNP, CDaaSLinuxCloudP ]
+
+stages:
+- stage: deploy
+  # dependsOn: build
+  displayName: "${{ parameters.action }}"
+  variables:
+    pauseImage: "${{ replace(replace(lower(parameters.buildAcrReadEndpoint), '-acr-read', ''), '-', '') }}.azurecr.io/google-containers/pause:latest"
+    chartName: chaos-mesh-manifests
+    checkoutPath: "nebula-common"
+    buildAcrWriteEndpoint: "${{ parameters.buildAcrWriteEndpoint }}"
+    buildAcrReadEndpoint: "${{ parameters.buildAcrReadEndpoint }}"
+    kubeconfig: $(System.DefaultWorkingDirectory)/kubeconfig_${{ parameters.aksName }}
+  jobs:
+
+    - deployment: prepare_aks
+      displayName: "Prepare AKS"
+      environment: ${{ parameters.azureDevOpsEnvironment }}
+      condition: eq('${{ parameters.action }}', 'deploy')
+      pool: ${{ parameters.agentPool }}
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              # needed for the scripts
+              - checkout: "${{ parameters.repoName }}"
+                path: "${{ variables.checkoutPath }}"
+
+              - task: DownloadBuildArtifacts@1
+                inputs:
+                  buildType: 'current'
+                  downloadType: 'specific'
+                  downloadPath: "$(Agent.BuildDirectory)/${{ variables.checkoutPath }}"
+
+              - task: AzureCLI@2
+                displayName: Start AKS
+                env:
+                  KUBECONFIG: ${{ variables.kubeconfig }}
+                  AKS_NAME: ${{ parameters.aksName }}
+                inputs:
+                  workingDirectory: "$(Agent.BuildDirectory)/${{ variables.checkoutPath }}"
+                  azureSubscription: ${{ parameters.armServiceConnection }}
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  visibleAzLogin: false
+                  inlineScript: |
+                    set -e
+
+                    # Set Subscription
+                    az account set --subscription "${{ parameters.subscriptionId }}"
+
+                    if [ -z "$AKS_NAME" ]; then
+                      printf "AKS_NAME environment variable not set\n" 1>&2
+                      exit 1
+                    fi
+
+                    if [ -z "$RG_NAME" ]; then
+                      RG_NAME=$(az resource list -n "$AKS_NAME" --query '[].resourceGroup' -otsv)
+                      if [ -z "$RG_NAME" ]; then
+                        SUBS_NAME=$(az account show --query 'name')
+                        printf "No AKS found with name: '%s' in subscription '%s'" "$AKS_NAME" "$SUBS_NAME" 1>&2
+                        exit 1
+                      fi
+                      printf "Found resource group: %s" "$RG_NAME"
+                    fi
+
+                    aksState=$(az aks show -n "$AKS_NAME" -g "${RG_NAME}" --query "powerState" -otsv)
+                    if [ "$aksState" != "Running" ]; then
+                      printf "\n#### Starting %s cluster\n" "$AKS_NAME"
+                      az aks start --resource-group "${RG_NAME}" --name "${AKS_NAME}"
+                    else
+                      printf "\n#### State of %s is '%s', doing nothing" "$AKS_NAME" "$aksState"
+                    fi
+
+              - task: AzureCLI@2
+                displayName: Get AKS Credentials
+                env:
+                  KUBECONFIG: ${{ variables.kubeconfig }}
+                  AKS_NAME: ${{ parameters.aksName }}
+                inputs:
+                  workingDirectory: "$(Agent.BuildDirectory)/${{ variables.checkoutPath }}"
+                  azureSubscription: ${{ parameters.armServiceConnection }}
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  visibleAzLogin: false
+                  inlineScript: |
+                    set -e
+
+                    # Set Subscription
+                    az account set --subscription "${{ parameters.subscriptionId }}"
+
+                    if [ -z "$AKS_NAME" ]; then
+                      printf "AKS_NAME environment variable not set\n" 1>&2
+                      exit 1
+                    fi
+
+                    if [ -z "$RG_NAME" ]; then
+                      RG_NAME=$(az resource list -n "$AKS_NAME" --query '[].resourceGroup' -otsv)
+                      if [ -z "$RG_NAME" ]; then
+                        SUBS_NAME=$(az account show --query 'name')
+                        printf "No AKS found with name: '%s' in subscription '%s'" "$AKS_NAME" "$SUBS_NAME" 1>&2
+                        exit 1
+                      fi
+                      printf "Found resource group: %s" "$RG_NAME"
+                    fi
+
+                    printf "\n#### Getting k8s credentials\n"
+
+                    if [ -z "$KUBECONFIG" ]; then
+                      KUBECONFIG=$HOME/.kube/config
+                    fi
+
+                    printf "#### KUBECONFIG=%s\n" "$KUBECONFIG"
+                    az aks get-credentials --overwrite-existing \
+                      --context "${AKS_NAME}" \
+                      --resource-group "${RG_NAME}" \
+                      --name "${AKS_NAME}" \
+                      --file "${KUBECONFIG}"
+                    kubelogin convert-kubeconfig -l azurecli
+                    kubectl config use-context "${AKS_NAME}"
+
+              # CDaaS deploy task looks for "image" in the yaml files to determine what images it should copy.
+              # Unfortunately, chaos mesh has that field in the CRDs, so the task breaks when trying to deploy them.
+              # Hence, they need to be deployed with plain kubectl.
+              - task: AzureCLI@2
+                displayName: Prepare AKS for deploy
+                env:
+                  AKS_NAME: ${{ parameters.aksName }}
+                  K8S_FILES: $(System.DefaultWorkingDirectory)/${{ variables.chartName }}
+                  K8S_NAMESPACE: "${{ parameters.k8sNamespace }}"
+                  KUBECONFIG: ${{ variables.kubeconfig }}
+                inputs:
+                  workingDirectory: "$(Agent.BuildDirectory)/${{ variables.checkoutPath }}"
+                  azureSubscription: ${{ parameters.armServiceConnection }}
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  visibleAzLogin: false
+                  inlineScript: |
+                    # Set Subscription
+                    az account set --subscription "${{ parameters.subscriptionId }}"
+
+                    printf "\n#### Apply namespace %s" "$K8S_NAMESPACE"
+                    kubectl create namespace "$K8S_NAMESPACE" \
+                        --dry-run=client -o yaml | kubectl apply -f -
+
+                    printf "\n#### Applying CRDs:\n %s \n" "$(ls ${K8S_FILES}/crd)"
+                    kubectl apply --server-side=true \
+                        --overwrite=true \
+                        -f ${K8S_FILES}/crd
+
+    # We use a different job because CDaaS Deploy Task does not allow
+    # to overwrite an existing kubectl context and fails
+    - deployment: deploy
+      displayName: "Deploy Chaos Mesh to AKS"
+      dependsOn: prepare_aks
+      environment: "${{ parameters.azureDevOpsEnvironment }}"
+      condition: and(eq('${{ parameters.action }}', 'deploy'), succeeded())
+      pool: ${{ parameters.agentPool }}
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - checkout: "${{ parameters.repoName }}"
+                path: "${{ variables.checkoutPath }}"
+
+              - task: DownloadBuildArtifacts@1
+                inputs:
+                  buildType: 'current'
+                  downloadType: 'specific'
+                  downloadPath: "$(Agent.BuildDirectory)/${{ variables.checkoutPath }}"
+                  artifactName: ${{ variables.chartName }}
+
+              - task: DownloadPipelineArtifact@2
+                inputs:
+                  buildType: 'specific'
+                  project: 'IngOne'
+                  definition: $(System.DefinitionId)
+                  buildVersionToDownload: 'latest'
+                  tags: 'chaos-mesh-scan'
+                  targetPath: "$(Agent.BuildDirectory)/${{ variables.checkoutPath }}"
+                  itemPattern: |
+                    **
+                    /!(${{ variables.chartName }})
+
+              - task: CDaaSContainerDeploy@5
+                displayName: 'Deploy Chaos Mesh'
+                env:
+                  KUBECONFIG: ~/.kube/config
+                inputs:
+                  workingDirectory: "$(Agent.BuildDirectory)/${{ variables.checkoutPath }}"
+                  subscriptionId: "${{ parameters.subscriptionId }}"
+                  containerHostingPlatform: 'ichaServiceConnection'
+                  namespace: ${{ parameters.k8sNamespace }}
+                  armServiceEndpoint: ${{ parameters.armServiceConnection }}
+                  aksResourceGroup: ${{ parameters.aksResourceGroup }}
+                  aksResourceName: ${{ parameters.aksName }}
+                  buildAcrEndpoint: "${{ parameters.buildAcrWriteEndpoint }}"
+                  acrRuntimeRegistryURL: "${{ parameters.runtimeAcrName }}.azurecr.io"
+                  deploymentOrchestrator: 'kubectl'
+                  kubectlCommand: 'apply'
+                  kubectlArguments: '--filename $(Agent.BuildDirectory)/${{ variables.checkoutPath }}/${{ variables.chartName }}'
+
+              - task: CDaaSContainerDeploy@5
+                displayName: 'Check Chaos Controller Manager'
+                env:
+                  KUBECONFIG: ~/.kube/config
+                inputs:
+                  workingDirectory: "$(Agent.BuildDirectory)/${{ variables.checkoutPath }}"
+                  subscriptionId: "${{ parameters.subscriptionId }}"
+                  containerHostingPlatform: 'ichaServiceConnection'
+                  namespace: ${{ parameters.k8sNamespace }}
+                  armServiceEndpoint: ${{ parameters.armServiceConnection }}
+                  aksResourceGroup: ${{ parameters.aksResourceGroup }}
+                  aksResourceName: ${{ parameters.aksName }}
+                  buildAcrEndpoint: "${{ parameters.buildAcrReadEndpoint }}"
+                  acrRuntimeRegistryURL: "${{ parameters.runtimeAcrName }}.azurecr.io"
+                  deploymentOrchestrator: 'kubectl'
+                  kubectlCommand: 'rollout status'
+                  kubectlArguments: '--timeout 2m --watch deployment/chaos-controller-manager'
+
+              - task: CDaaSContainerDeploy@5
+                displayName: 'Check Chaos Demon'
+                env:
+                  KUBECONFIG: ~/.kube/config
+                inputs:
+                  workingDirectory: "$(Agent.BuildDirectory)/${{ variables.checkoutPath }}"
+                  subscriptionId: "${{ parameters.subscriptionId }}"
+                  containerHostingPlatform: 'ichaServiceConnection'
+                  namespace: ${{ parameters.k8sNamespace }}
+                  armServiceEndpoint: ${{ parameters.armServiceConnection }}
+                  aksResourceGroup: ${{ parameters.aksResourceGroup }}
+                  aksResourceName: ${{ parameters.aksName }}
+                  buildAcrEndpoint: "${{ parameters.buildAcrReadEndpoint }}"
+                  acrRuntimeRegistryURL: "${{ parameters.runtimeAcrName }}.azurecr.io"
+                  deploymentOrchestrator: 'kubectl'
+                  kubectlCommand: 'rollout status'
+                  kubectlArguments: '--timeout 2m --watch daemonset/chaos-daemon'
+              # Pause container is not deployed immediately, so cdaas deploy
+              # task does not intercept it and we need to sync it manually.
+              - task: CDaaSContainerSync@2
+                displayName: Sync container pause image
+                inputs:
+                  imageName: "${{ variables.pauseImage }}"
+                  sourceCredentials: 'serviceconnection'
+                  sourceEndpoint: "${{ parameters.buildAcrReadEndpoint }}"
+                  targetCredentials: 'armserviceconnection'
+                  targetArmEndpoint: ${{ parameters.armServiceConnection }}
+                  targetRegistry: "${{ parameters.runtimeAcrName }}.azurecr.io"
+
+
+    - deployment: remove_chaos_mesh
+      displayName: "Remove Chaos Mesh from AKS"
+      environment: "${{ parameters.azureDevOpsEnvironment }}"
+      condition: and(eq('${{ parameters.action }}', 'remove'), succeeded())
+      pool: ${{ parameters.agentPool }}
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+
+              - task: DownloadBuildArtifacts@1
+                inputs:
+                  buildType: 'current'
+                  downloadType: 'specific'
+                  downloadPath: "$(Agent.BuildDirectory)/${{ variables.checkoutPath }}"
+                  artifactName: ${{ variables.chartName }}
+
+              - task: AzureCLI@2
+                displayName: Delete Chaos Mesh
+                env:
+                  AKS_NAME: ${{ parameters.aksName }}
+                  RG_NAME: ${{ parameters.aksResourceGroup }}
+                  K8S_FILES: ${{ variables.chartName }}
+                  K8S_NAMESPACE: ${{ parameters.k8sNamespace }}
+                  KUBECONFIG: ${{ variables.kubeconfig }}
+                inputs:
+                  workingDirectory: "$(Agent.BuildDirectory)/${{ variables.checkoutPath }}"
+                  azureSubscription: ${{ parameters.armServiceConnection }}
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  visibleAzLogin: false
+                  inlineScript: |
+                    # Set Subscription
+                    az account set --subscription "${{ parameters.subscriptionId }}"
+
+                    aksState=$(az aks show -n "$AKS_NAME"-g ${RG_NAME} --query "powerState" -otsv)
+                    if ["$aksState" -ne "Running" ]; then
+                      printf "\n#### Starting %s cluster\n" "$AKS_NAME"
+                      az aks start --resource-group ${RG_NAME} \
+                          --name ${AKS_NAME}
+                    else
+                      printf "\n#### State of %s is %s" "$AKS_NAME" "$aksState"
+                    fi
+
+                    printf "\n#### Getting k8s credentials\n"
+                    printf "\n#### Using KUBECONFIG=%s\n" "$KUBECONFIG"
+                    az aks get-credentials --overwrite-existing \
+                        --context ${AKS_NAME} \
+                        --resource-group ${RG_NAME} \
+                        --name ${AKS_NAME}
+                    kubelogin convert-kubeconfig -l azurecli
+                    kubectl config use-context ${AKS_NAME}
+
+                    kubectl delete namespace "$K8S_NAMESPACE"
+                    kubectl delete -f ./${K8S_FILES}/crd

@@ -1,0 +1,77 @@
+parameters:
+  - name: serviceConnection
+    type: string
+  - name: wifPool
+    type: string
+  - name: wifProvider
+    type: string
+  - name: serviceAccount
+    type: string
+
+steps:
+  - task: AzureCLI@2
+    inputs:
+      azureSubscription: ${{ parameters.serviceConnection }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      visibleAzLogin: false
+      inlineScript: |
+        MANAGED_IDENTITY_ID=$(az account show --query user.name --output tsv)
+        MANAGED_IDENTITY_NAME=$(az ad sp show --id "$MANAGED_IDENTITY_ID" --query displayName --output tsv)
+        if [[ -z $MANAGED_IDENTITY_NAME ]] || [[ ! $MANAGED_IDENTITY_NAME =~ P[0-9]+_managed_identity_(non)?prod ]]; then
+          echo "ERROR: Managed identity name does not match expected pattern 'P[0-9]+_managed_identity_(non)?prod'." >&2
+          exit 1
+        fi
+
+        echo "INFO: Getting azure account access token"
+        AZURE_ACCESS_TOKEN=$(az account get-access-token --resource api://gcp.nebula.ing.com/prod/wif/cdaas-managed-ids --query accessToken --output tsv)
+
+        echo "INFO: Federating Google Workload Identity Pool credential"
+        RESULT=$(curl --silent -0 -X POST https://sts.googleapis.com/v1/token \
+        -H 'Content-Type: text/json; charset=utf-8' \
+        -d @- <<EOF
+        {
+            "audience"           : "//iam.googleapis.com/projects/974285111626/locations/global/workloadIdentityPools/${WIF_POOL}/providers/${WIF_PROVIDER}",
+            "grantType"          : "urn:ietf:params:oauth:grant-type:token-exchange",
+            "requestedTokenType" : "urn:ietf:params:oauth:token-type:access_token",
+            "scope"              : "https://www.googleapis.com/auth/cloud-platform",
+            "subjectTokenType"   : "urn:ietf:params:oauth:token-type:jwt",
+            "subjectToken"       : "$AZURE_ACCESS_TOKEN"
+        }
+        EOF
+        )
+
+        echo "INFO: Verify Workload Identity Pool credential"
+        POOL_TOKEN=$(jq -r .access_token <<< "$RESULT")
+        ERROR_MESSAGE="$(jq -r .error_description <<< "$RESULT")"
+        if [[ -z $POOL_TOKEN ]] || [[ $POOL_TOKEN == null ]]; then
+            echo "ERROR: Failed to federate Google Workload Identity Pool credential for $MANAGED_IDENTITY_NAME, $ERROR_MESSAGE">&2
+            exit 1
+        fi
+
+        echo "INFO: Impersonating Google service account"
+        RESULT=$(curl --silent -0 -X POST https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${SERVICE_ACCOUNT}:generateAccessToken \
+        -H "Content-Type: text/json; charset=utf-8" \
+        -H "Authorization: Bearer $POOL_TOKEN" \
+        -d @- <<EOF
+        {
+            "scope": [ "https://www.googleapis.com/auth/cloud-platform" ]
+        }
+        EOF
+        )
+
+        echo "INFO: Verify service account credential"
+        SA_TOKEN=$(jq -r .accessToken <<< "$RESULT")
+        if [[ -z $SA_TOKEN ]] || [[ $SA_TOKEN == null ]]; then
+            echo "ERROR: Failed to impersonate service account $SERVICE_ACCOUNT using Workload Identity Pool credential of $MANAGED_IDENTITY_NAME, $RESULT"
+            exit 1
+        fi
+
+        echo "INFO: Exporting service account credentials"
+        echo "##vso[task.setvariable variable=GOOGLE_OAUTH_ACCESS_TOKEN;issecret=true]$SA_TOKEN"
+        echo "##vso[task.setvariable variable=CLOUDSDK_AUTH_ACCESS_TOKEN;issecret=true]$SA_TOKEN"
+    displayName: Exchange Google credentials
+    env:
+      WIF_POOL: ${{ parameters.wifPool}}
+      WIF_PROVIDER: ${{ parameters.wifProvider}}
+      SERVICE_ACCOUNT: ${{ parameters.serviceAccount}}

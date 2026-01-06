@@ -1,0 +1,76 @@
+parameters:
+ - name: buildTags
+   displayName: Build Tags
+   type: string
+   default: ' '
+ - name: environment
+   displayName: Environment
+   type: string
+   default: nonprod
+   values:
+     - nonprod
+     - prod
+ - name: dependsOn
+   type: object
+   default: []
+stages:
+ - stage: ApplybuildTags
+   displayName: "Apply and Validate Build Tags"
+   jobs:
+     - job: applyBuildTags
+       displayName: "Apply Build Tags"
+       steps:
+         - script: |
+            #!/bin/
+            #Validating Build Tags
+            echo "Validating build tags..."
+            tags="${{ parameters.buildTags }}"
+            environment="${{ parameters.environment }}"
+            # Check if no tags are provided
+            if [ -z "${tags// }" ]; then
+              echo "Error: No build tags provided."
+              exit 1
+            fi
+            # Normalize tags (remove extra spaces and ensure proper formatting)
+            tags=$(echo "$tags" | sed 's/, */,/g' | sed 's/^,*//;s/,*$//')
+            IFS=',' read -r -a tag_array <<< "$tags"
+            echo "Environment: $environment"
+            echo "Parsed tags: ${tag_array[@]}"
+            # Initialize CHG validation flag
+            has_chg_tag=false
+            # Perform validation only if environment is "prod"
+            if [ "$environment" = "prod" ]; then
+              echo "Validating CHG tag for production environment..."
+              for tag in "${tag_array[@]}"; do
+                # Trim spaces from the tag
+                tag=$(echo "$tag" | xargs)
+                if [[ "${tag^^}" =~ ^CHG[0-9]{7}$ ]]; then
+                  has_chg_tag=true
+                  break
+                fi
+              done
+              # If no valid CHG tag is found, throw an error
+              if [ "$has_chg_tag" = false ]; then
+                echo "Error: In the 'prod' environment, at least one build tag must start with 'CHG' followed by 7 digits."
+                exit 1
+              fi
+            else
+              echo "Skipping CHG validation for non-prod environment."
+            fi
+            echo "Build tags validation passed."
+            echo "Tags to be applied: ${tags}"
+
+            #Applying Build Tags to the Pipeline
+            echo "Applying Build Tags: '${{ parameters.buildTags }}'"
+            # Split buildTags into an array
+            IFS=',' read -r -a buildTagsArray <<< "${{ parameters.buildTags }}"
+            # Apply each tag to the pipeline run
+            for id in "${buildTagsArray[@]}"; do
+            echo "Adding tag: $id"
+            buildTag="$id"
+            echo "##vso[build.addbuildtag]$buildTag"
+            done
+            echo "All build tags have been applied."
+
+
+           displayName: "Validating and Applying Build Tags"

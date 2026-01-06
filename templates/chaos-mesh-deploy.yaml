@@ -1,0 +1,115 @@
+parameters:
+  - name: prismaServiceConnection
+    displayName: Prisma Service Connection
+    type: string
+  # We need to scan container images with CDaaS task
+  # but that can only do one image at the time
+  # so we need to have the list ready at compile time to template the pipeline
+  - name: chaosMeshImages
+    displayName: Chaos Mesh Images
+    type: object
+    default:
+      - "ghcr.io/chaos-mesh/chaos-daemon:v2.6.3"
+      - "ghcr.io/chaos-mesh/chaos-mesh:v2.6.3"
+      - "ghcr.io/chaos-mesh/chaos-coredns:v0.2.6"
+      - "gcr.io/google-containers/pause:latest"
+
+  - name: chaosMeshWhitelistFile
+    displayName: Whitelist File
+    type: string
+
+  - name: chaosMeshValues
+    displayName: Chaos Mesh Chart Values File
+    type: string
+    default: templates/values/chaos-mesh-values.yaml
+
+  - name: buildAcr
+    displayName: ACR (IRG)
+    type: string
+
+  - name: buildAcrWriteEndpoint
+    displayName: ACR (IRG) Write Endpoint
+    type: string
+
+  - name: buildAcrReadEndpoint
+    displayName: (IRG) ACR Read Endpoint
+    type: string
+
+  - name: azureDevOpsEnvironment
+    displayName: Azure DevOps Environment
+
+  - name: armServiceConnection
+    displayName: Azure Subscription Service Connection
+    type: string
+
+  - name: subscriptionId
+    displayName: Azure Subscription ID
+    type: string
+
+  - name: aksName
+    displayName: Name of the AKS cluster
+    type: string
+
+  - name: aksResourceGroup
+    displayName: Resource Group of the AKS cluster
+    type: string
+
+  - name: action
+    displayName: Action
+    type: string
+    default: "deploy"
+    values: ["deploy", "remove"]
+
+  - name: runtimeAcrName
+    displayName: ACR used by AKS (runtime)
+    type: string
+
+  - name: agentPool
+    displayName: OnePipeline Agent Pool
+    type: string
+    values: [ CDaaSLinuxCloudNP, CDaaSLinuxCloudP ]
+
+  - name: scanImages
+    displayName: Scan Images
+    type: boolean
+    default: true
+
+  - name: repoName
+    displayName: Repository Name
+    type: string
+    default: templates
+
+stages:
+  - ${{ if and(eq(parameters.scanImages, true), eq(parameters.action, 'deploy')) }}:
+    - stage: pull_and_scan
+      jobs:
+        - ${{ each img in parameters.chaosMeshImages }}:
+          - template: ${{variables['System.DefaultWorkingDirectory']}}/templates/stages/jobs/scan-and-push-images.yaml
+            parameters:
+              prismaServiceConnection: ${{ parameters.prismaServiceConnection }}
+              image:
+                name: ${{ img }}
+                whitelist: ${{variables['System.DefaultWorkingDirectory']}}/${{ parameters.chaosMeshWhitelistFile }}
+              buildAcr: ${{ parameters.buildAcr }}
+              buildAcrWriteEndpoint: ${{ parameters.buildAcrWriteEndpoint }}
+
+  - template: ${{variables['System.DefaultWorkingDirectory']}}/templates/stages/build-chaos-mesh.yaml
+    parameters:
+      buildAcr: ${{ parameters.buildAcr }}
+      buildAcrWriteEndpoint: ${{ parameters.buildAcrWriteEndpoint }}
+      runtimeAcrName: ${{ parameters.runtimeAcrName }}
+      repoName: ${{ parameters.repoName }}
+      chaosMeshValues: ${{ parameters.chaosMeshValues }}
+
+  - template: ${{variables['System.DefaultWorkingDirectory']}}/templates/stages/deploy-chaos-mesh.yaml
+    parameters:
+      azureDevOpsEnvironment: ${{ parameters.azureDevOpsEnvironment }}
+      armServiceConnection: ${{ parameters.armServiceConnection }}
+      subscriptionId: ${{ parameters.subscriptionId }}
+      aksName: ${{ parameters.aksName }}
+      aksResourceGroup: ${{ parameters.aksResourceGroup }}
+      action: ${{ parameters.action }}
+      buildAcrWriteEndpoint: ${{ parameters.buildAcrWriteEndpoint }}
+      buildAcrReadEndpoint: ${{ parameters.buildAcrReadEndpoint }}
+      runtimeAcrName: ${{ parameters.runtimeAcrName }}
+      agentPool: ${{ parameters.agentPool }}

@@ -1,0 +1,30 @@
+trigger: none
+
+stages:
+  - stage: linting
+    jobs:
+      - job: precommit
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "3.x"
+            displayName: "Installing Python"
+
+          - script: |
+              python -m pip install --upgrade pip
+              pip install pre-commit
+              pre-commit --version
+              cd "$(Build.SourcesDirectory)"
+              pre-commit install
+              pre-commit autoupdate --repo https://github.com/pre-commit/pre-commit-hooks
+            displayName: "Install dependencies"
+
+          - script: |
+              set +e
+              set -x
+              pre-commit run -a -v
+              build_exit_code=$?
+              exit ${build_exit_code}
+            displayName: "Run pre-commit"

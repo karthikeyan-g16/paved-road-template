@@ -1,0 +1,67 @@
+trigger:
+  branches:
+    include:
+      - master
+  paths:
+    include:
+      - templates/*
+
+stages:
+  - stage: apply_tags
+    displayName: Apply Git Tags
+    jobs:
+      - job:
+        displayName: Apply Git Tags
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            persistCredentials: true
+
+          - bash: |
+              buildNumber=$(Build.BuildNumber)
+
+              if [[ $(Build.SourceBranchName) == "master" ]]
+              then
+                tagName="v$(cat $(Build.SourcesDirectory)/templates/version)"
+                tagNameLatest="latest"
+              else
+                tagName="v$(cat $(Build.SourcesDirectory)/templates/version)-dev-$( echo ${buildNumber} | tr -d '.')"
+                tagNameLatest="latest-dev"
+              fi
+
+              echo "Version Tag defined as '$tagName'."
+              echo "Generic Tag defined as '$tagNameLatest'."
+
+              echo "##vso[task.setvariable variable=tagName;]$tagName"
+              echo "##vso[task.setvariable variable=tagNameLatest;]$tagNameLatest"
+            displayName: Define version and generic tags
+
+          - bash: |
+              set -e
+
+              git config user.email "public.cloud.pavedroads@ing.com"
+              git config user.name "Nebula Enablement"
+
+              tagSearch=$(git tag --list "$(tagName)")
+              if [[ -n "$tagSearch" ]]; then
+                echo "The tag '$(tagName)' already exists on this repo."
+                echo "Either upgrade the version file or delete the existing tag."
+                exit 1
+              fi
+
+              echo "The tag '$(tagName)' does not exist on this repo."
+            displayName: Check if version tag already exists
+
+          - bash: |
+              set -e
+
+              echo "Tagging head as '$(tagName)'."
+              git tag --annotate "$(tagName)" --message "$(tagName)"
+              git push origin "$(tagName)"
+
+              echo "=================="
+              echo "Replacing '$(tagNameLatest)' to use the contents of '$(tagName)'."
+              git tag --annotate "$(tagNameLatest)" --message "$(tagName)" --force
+              git push origin "$(tagNameLatest)" --force
+            displayName: Push new version and generic tags

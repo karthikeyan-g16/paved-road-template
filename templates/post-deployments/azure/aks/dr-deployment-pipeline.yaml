@@ -1,0 +1,308 @@
+parameters:
+  - name: serviceConnection
+    type: string
+  - name: subscriptionId
+    type: string
+  - name: primaryClusterId
+    type: string
+  - name: primaryACR
+    type: string
+  - name: stopSecondaryCluster
+    type: boolean
+    default: false
+  - name: filterYaml
+    type: boolean
+    default: true
+  - name: secondaryClusterId
+    type: string
+  - name: namespace
+    type: string
+    default: "default"
+  - name: secondaryACR
+    type: string
+  - name: buildAcrWrite
+    type: string
+  - name: buildAcrEndpoint
+    type: string
+  - name: prismaEndpoint
+    type: string
+  - name: agentPool
+    displayName: Agent Pool
+    type: string
+    default: CDaaSLinuxCloudNP
+    values:
+      - CDaaSLinuxCloudNP
+      - CDaaSLinuxCloudP
+      - LinuxVNextCloudNP
+  - name: dependsOn
+    type: object
+    default: []
+
+stages:
+  - stage: extract_cluster_info
+    dependsOn: ${{ parameters.dependsOn }}
+    displayName: "Extract Cluster Info"
+    jobs:
+      - job: "extract_info"
+        displayName: "Extract Resource Group and Cluster Name"
+        pool: ${{ parameters.agentPool }}
+        steps:
+          - task: AzureCLI@2
+            name: extract_cluster_info_task
+            displayName: "Extract Cluster Info"
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              visibleAzLogin: false
+              inlineScript: |
+                # Set Subscription
+                az account set --subscription "${{ parameters.subscriptionId }}"
+
+                # Get Subscription ID
+                subscriptionId=$(az account show --query id -o tsv)
+                echo "##vso[task.setvariable variable=subscriptionId;isOutput=true]$subscriptionId"
+                echo "Subscription ID set: $subscriptionId"
+
+                # Extract resource group and cluster name from primaryClusterId
+                IFS='/' read -ra ADDR <<< "${{ parameters.primaryClusterId }}"
+                primaryResourceGroup="${ADDR[4]}"
+                primaryClusterName="${ADDR[8]}"
+                echo "##vso[task.setvariable variable=primaryResourceGroup;isOutput=true]$primaryResourceGroup"
+                echo "##vso[task.setvariable variable=primaryClusterName;isOutput=true]$primaryClusterName"
+                echo "Primary Resource Group: $primaryResourceGroup"
+                echo "Primary Cluster Name: $primaryClusterName"
+
+                # Extract resource group and cluster name from secondaryClusterId
+                IFS='/' read -ra ADDR <<< "${{ parameters.secondaryClusterId }}"
+                secondaryResourceGroup="${ADDR[4]}"
+                secondaryClusterName="${ADDR[8]}"
+                echo "##vso[task.setvariable variable=secondaryResourceGroup;isOutput=true]$secondaryResourceGroup"
+                echo "##vso[task.setvariable variable=secondaryClusterName;isOutput=true]$secondaryClusterName"
+                echo "Secondary Resource Group: $secondaryResourceGroup"
+                echo "Secondary Cluster Name: $secondaryClusterName"
+
+  - stage: check_cluster_status
+    dependsOn: extract_cluster_info
+    displayName: "Check Cluster Status"
+    variables:
+      subscriptionId: $[ stageDependencies.extract_cluster_info.extract_info.outputs['extract_cluster_info_task.subscriptionId'] ]
+      secondaryResourceGroup: $[ stageDependencies.extract_cluster_info.extract_info.outputs['extract_cluster_info_task.secondaryResourceGroup'] ]
+      secondaryClusterName: $[ stageDependencies.extract_cluster_info.extract_info.outputs['extract_cluster_info_task.secondaryClusterName'] ]
+    jobs:
+      - job: check_cluster_status
+        displayName: "Check if Cluster is Running"
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: AzureCLI@2
+            name: check_cluster_status
+            displayName: "Check AKS Status"
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              visibleAzLogin: false
+              inlineScript: |
+                # Set Subscription
+                az account set --subscription "${{ parameters.subscriptionId }}"
+
+                # Check if AKS cluster is running
+                clusterStatus=$(az aks show --resource-group $(secondaryResourceGroup) --name $(secondaryClusterName) --query 'powerState' -o tsv)
+                echo "AKS Cluster Status: $clusterStatus"
+
+                if [ "$clusterStatus" != "Running" ]; then
+                  echo "AKS cluster is not running. Starting the cluster..."
+                  az aks start --resource-group $(secondaryResourceGroup) --name $(secondaryClusterName)
+                  echo "Cluster started successfully."
+                fi
+
+  - stage: download_and_filter_yaml
+    displayName: "Download and Filter YAML"
+    dependsOn: check_cluster_status
+    condition: and(succeeded(), eq(${{ parameters.filterYaml }}, true))
+    jobs:
+      - job: download_and_filter_yaml_job
+        displayName: "Download and Filter YAML"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - checkout: self
+          - task: DownloadBuildArtifacts@1
+            inputs:
+              buildType: "current"
+              downloadType: "specific"
+              downloadPath: "$(Pipeline.Workspace)"
+
+          - task: Bash@3
+            inputs:
+              targetType: 'inline'
+              script: |
+                WORKLOAD_FILE="$(Pipeline.Workspace)/deployArtifacts/workload.yaml"
+
+                # Check if there are cron jobs and remove them
+                if yq e '.kind == "CronJob" | length > 0' "$WORKLOAD_FILE" >/dev/null 2>&1; then
+                  echo "Cronjobs found. Removing..."
+                  yq e 'select(.kind != "CronJob")' -i "$WORKLOAD_FILE"
+                  echo "Removed cron jobs from workload.yaml"
+                else
+                  echo "No cron jobs found in workload.yaml"
+                fi
+
+                # Check for Job objects and remove them
+                if yq e '.kind == "Job" | length > 0' "$WORKLOAD_FILE" >/dev/null 2>&1; then
+                  echo "Job objects found. Removing..."
+                  yq e 'select(.kind != "Job")' -i "$WORKLOAD_FILE"
+                  echo "Removed Job objects from workload.yaml"
+                else
+                  echo "No Job objects found in workload.yaml"
+                fi
+
+                # Rename the workload.yaml to workload-secondary.yaml
+                mv "$WORKLOAD_FILE" "$(Pipeline.Workspace)/deployArtifacts/workload-secondary.yaml"
+                echo "Renamed workload.yaml to workload-secondary.yaml"
+
+            displayName: "Remove Cron and Jobs"
+
+          - task: PublishBuildArtifacts@1
+            displayName: "Publish filtered artifacts"
+            inputs:
+              PathtoPublish: "$(Pipeline.Workspace)/deployArtifacts"
+              ArtifactName: "deployArtifacts"
+              publishLocation: "Container"
+
+  - stage: deploy_primary_workload
+    condition: succeeded()
+    dependsOn:
+      - download_and_filter_yaml
+      - extract_cluster_info
+    displayName: "Deploy Workloads to Primary AKS"
+    variables:
+      subscriptionId: $[ stageDependencies.extract_cluster_info.extract_info.outputs['extract_cluster_info_task.subscriptionId'] ]
+      primaryResourceGroup: $[ stageDependencies.extract_cluster_info.extract_info.outputs['extract_cluster_info_task.primaryResourceGroup'] ]
+      primaryClusterName: $[ stageDependencies.extract_cluster_info.extract_info.outputs['extract_cluster_info_task.primaryClusterName'] ]
+    jobs:
+      - job: "deploy"
+        displayName: "Deploy Workloads to Primary AKS"
+        pool: ${{ parameters.agentPool }}
+        steps:
+          - task: DownloadBuildArtifacts@1
+            inputs:
+              buildType: "current"
+              downloadType: "specific"
+              downloadPath: "$(Pipeline.Workspace)"
+          - task: CDaaSContainerDeploy@5
+            displayName: "Deploying Resources"
+            inputs:
+              containerHostingPlatform: "ichaServiceConnection"
+              namespace: ${{ parameters.namespace }}
+              subscriptionId: $(subscriptionId)
+              armServiceEndpoint: ${{ parameters.serviceConnection }}
+              aksResourceGroup: $(primaryResourceGroup)
+              aksResourceName: $(primaryClusterName)
+              buildAcrEndpoint: ${{ parameters.buildAcrWrite }}
+              acrRuntimeRegistryURL: ${{ parameters.primaryACR }}.azurecr.io
+              deploymentOrchestrator: "kubectl"
+              kubectlCommand: "apply"
+              kubectlArguments: "--filename $(Pipeline.Workspace)/deployArtifacts/workload.yaml"
+          - script: |
+              sleep 10m
+            displayName: "Deploying Workloads"
+          - task: CDaaSContainerDeploy@5
+            displayName: "Display All Pods"
+            inputs:
+              containerHostingPlatform: "ichaServiceConnection"
+              namespace: ${{ parameters.namespace }}
+              subscriptionId: $(subscriptionId)
+              armServiceEndpoint: ${{ parameters.serviceConnection }}
+              aksResourceGroup: $(primaryResourceGroup)
+              aksResourceName: $(primaryClusterName)
+              buildAcrEndpoint: ${{ parameters.buildAcrWrite }}
+              acrRuntimeRegistryURL: ${{ parameters.primaryACR }}.azurecr.io
+              deploymentOrchestrator: "kubectl"
+              kubectlCommand: "get"
+              kubectlArguments: "pods -o wide -A"
+
+  - stage: deploy_secondary_workload
+    displayName: "Deploy Workloads to Secondary AKS"
+    dependsOn:
+      - download_and_filter_yaml
+      - extract_cluster_info
+    variables:
+      subscriptionId: $[ stageDependencies.extract_cluster_info.extract_info.outputs['extract_cluster_info_task.subscriptionId'] ]
+      secondaryResourceGroup: $[ stageDependencies.extract_cluster_info.extract_info.outputs['extract_cluster_info_task.secondaryResourceGroup'] ]
+      secondaryClusterName: $[ stageDependencies.extract_cluster_info.extract_info.outputs['extract_cluster_info_task.secondaryClusterName'] ]
+    jobs:
+      - job: "deploy"
+        displayName: "Deploy Workloads to Secondary AKS"
+        pool: ${{ parameters.agentPool }}
+        steps:
+          - task: DownloadBuildArtifacts@1
+            inputs:
+              buildType: "current"
+              downloadType: "specific"
+              downloadPath: "$(Pipeline.Workspace)"
+          - task: CDaaSContainerDeploy@5
+            displayName: "Deploy Workload to Container"
+            inputs:
+              containerHostingPlatform: "ichaServiceConnection"
+              namespace: ${{ parameters.namespace }}
+              subscriptionId: $(subscriptionId)
+              armServiceEndpoint: ${{ parameters.serviceConnection }}
+              aksResourceGroup: $(secondaryResourceGroup)
+              aksResourceName: $(secondaryClusterName)
+              buildAcrEndpoint: ${{ parameters.buildAcrWrite }}
+              acrRuntimeRegistryURL: ${{ parameters.secondaryACR }}.azurecr.io
+              deploymentOrchestrator: "kubectl"
+              kubectlCommand: "apply"
+              kubectlArguments: "--filename $(Pipeline.Workspace)/deployArtifacts/workload-secondary.yaml"
+          - script: |
+              sleep 10m
+            displayName: "Deploying Workloads"
+          - task: CDaaSContainerDeploy@5
+            displayName: "Display All Pods"
+            inputs:
+              containerHostingPlatform: "ichaServiceConnection"
+              namespace: ${{ parameters.namespace }}
+              subscriptionId: $(subscriptionId)
+              armServiceEndpoint: ${{ parameters.serviceConnection }}
+              aksResourceGroup: $(secondaryResourceGroup)
+              aksResourceName: $(secondaryClusterName)
+              buildAcrEndpoint: ${{ parameters.buildAcrWrite }}
+              acrRuntimeRegistryURL: ${{ parameters.secondaryACR }}.azurecr.io
+              deploymentOrchestrator: "kubectl"
+              kubectlCommand: "get"
+              kubectlArguments: "pods -o wide -A"
+
+  - stage: stop_cluster
+    displayName: "Stop Secondary AKS Cluster"
+    dependsOn:
+      - deploy_primary_workload
+      - deploy_secondary_workload
+    variables:
+      secondaryResourceGroup: $[ stageDependencies.extract_cluster_info.extract_info.outputs['extract_cluster_info_task.secondaryResourceGroup'] ]
+      secondaryClusterName: $[ stageDependencies.extract_cluster_info.extract_info.outputs['extract_cluster_info_task.secondaryClusterName'] ]
+    condition: and(succeeded(), eq(${{ parameters.stopSecondaryCluster }}, true))
+    jobs:
+      - job: stop_cluster_job
+        displayName: "Stop Secondary AKS Cluster"
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: AzureCLI@2
+            name: stop_aks_cluster
+            displayName: "Stop AKS Cluster"
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              visibleAzLogin: false
+              inlineScript: |
+                # Set Subscription
+                az account set --subscription "${{ parameters.subscriptionId }}"
+
+                echo "Stopping the secondary AKS cluster..."
+                az aks stop --resource-group $(secondaryResourceGroup) --name $(secondaryClusterName)
+                echo "Cluster stopped successfully."

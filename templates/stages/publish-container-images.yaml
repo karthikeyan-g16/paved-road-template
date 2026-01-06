@@ -1,0 +1,53 @@
+parameters:
+  - name: images
+    displayName: List of images to pull, scan and store
+    type: object
+    default: []
+  - name: prismaServiceConnection
+    displayName: Prisma Service Connection
+    type: string
+  - name: whitelistFile
+    displayName: Path to the Prisma whitelist file
+    type: string
+  - name: buildAcr
+    displayName: ACR used to store scanned images
+    type: string
+  - name: buildAcrWriteEndpoint
+    displayName: Write endpoint of the ACR
+    type: string
+
+steps:
+  - task: Docker@2
+    displayName: "Docker login ${{ parameters.buildAcr }}"
+    inputs:
+      containerRegistry: ${{ parameters.buildAcrWriteEndpoint }}
+      command: "login"
+
+  - ${{ each image in parameters.images }}:
+    - task: Bash@3
+      displayName: Pull and tag ${{ image }}
+      inputs:
+        targetType: inline
+        script: |
+          img=${{ image }}
+          localImage="${{ parameters.buildAcr }}.azurecr.io/${img#*\/}"
+          docker pull ${img}
+          docker tag ${img} "${localImage}"
+          echo "##vso[task.setvariable variable=localImage]${localImage}"
+
+    - task: CDaaSPrismaScanning@1
+      continueOnError: true
+      displayName: "Scan ${{ image }}"
+      inputs:
+        prismaEndpoint: ${{ parameters.prismaServiceConnection }}
+        fullImageNameAndTag: "$(localImage)"
+        ${{ if gt(length(parameters.whitelistFile), 0) }}:
+          whitelist: "${{ parameters.whitelistFile }}"
+
+    - task: Bash@3
+      displayName: Push ${{ image }}
+      inputs:
+        targetType: inline
+        script: |
+          img=${{ image }}
+          docker push "${{ parameters.buildAcr }}.azurecr.io/${img#*\/}"

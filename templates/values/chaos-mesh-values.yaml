@@ -1,0 +1,39 @@
+# Values file to be used for deploying Chaos Mesh on Kubernetes
+# Consumers are supposed to deploy chaos mesh with this configuration
+
+enableProfiling: false
+# enableCtrlServer is a flag to enable ctrlserver which provides service to chaosctl in controller-manager.
+enableCtrlServer: false
+
+# Disable dashboard
+dashboard:
+  create: false
+  securityMode: false
+
+# required by AKS
+chaosDaemon:
+  runtime: containerd
+  socketPath: /run/containerd/containerd.sock
+  privileged: false
+  capabilities:
+    add:
+      # see processes, mount file systems, and more.
+      - SYS_ADMIN
+      # allow inherit capabilities
+      - SETPCAP
+      # transfer data to arbitrary processes
+      - SYS_PTRACE
+      # allow using node net interfaces
+      - NET_ADMIN
+  # Allow prometheus scraping
+  podAnnotations:
+    "prometheus.io/scrape": "true"
+    "prometheus.io/path": "/metrics"
+    "prometheus.io/port": "31766"
+
+controllerManager:
+  # Allow prometheus scraping
+  podAnnotations:
+    "prometheus.io/scrape": "true"
+    "prometheus.io/path": "/metrics"
+    "prometheus.io/port": "10080"

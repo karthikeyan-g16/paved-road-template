@@ -1,0 +1,97 @@
+parameters:
+
+  - name: buildAcr
+    displayName: (IRG) ACR
+    type: string
+
+  - name: buildAcrWriteEndpoint
+    displayName: (IRG) ACR Write Endpoint
+    type: string
+
+  - name: runtimeAcrName
+    displayName: ACR used by AKS (runtime)
+    type: string
+
+  # Chaos Studio Requires the namespace to be 'chaos-testing'
+  - name: k8sNamespace
+    displayName: K8s Namespace for Chaos Mesh
+    type: string
+    default: chaos-testing
+
+  - name: repoName
+    displayName: Repository Name
+    type: string
+    default: templates
+
+  - name: chaosMeshValues
+    displayName: Chaos Mesh Chart Values File
+    type: string
+    default: templates/values/chaos-mesh-values.yaml
+
+stages:
+- stage: build
+  displayName: "Build"
+  variables:
+    checkoutPath: "templates"
+    buildAcrWriteEndpoint: "${{ parameters.buildAcrWriteEndpoint }}"
+  jobs:
+    - job: "build"
+      displayName: "Build Chaos Mesh Helm Chart Template"
+      pool:
+        vmImage: "ubuntu-latest"
+      steps:
+        - checkout: "${{ parameters.repoName }}"
+          path: "${{ variables.checkoutPath }}"
+        # We must replace the image registry with the one specific to the team.
+        # Also, CDaaSContainerDeploy task breaks on the CRDs, so they must be
+        # deployed separately
+        - task: Bash@3
+          displayName: Build helm template
+          env:
+            CHAOS_MESH_VERSION: "2.6.3"
+            CHAOS_MESH_COREDNS: "ghcr.io/chaos-mesh/chaos-coredns:v0.2.6"
+            PAUSE_IMAGE: "gcr.io/google-containers/pause:latest"
+            BUILD_REGISTRY: "${{ parameters.buildAcr }}.azurecr.io"
+            RUNTIME_REGISTRY: "${{ parameters.runtimeAcrName }}.azurecr.io"
+            OUT_DIR: "${{ variables.checkoutPath }}/out/chaos-mesh"
+            K8S_NAMESPACE: "${{ parameters.k8sNamespace }}"
+            VALUES_FILE: "${{ parameters.chaosMeshValues }}"
+          inputs:
+            workingDirectory: "$(Agent.BuildDirectory)/${{ variables.checkoutPath }}"
+            targetType: inline
+            script: |
+              set -e
+
+              # debug
+              pwd
+              ls -l .
+
+              mkdir -p "$OUT_DIR/crd"
+
+              curl -sSL "https://mirrors.chaos-mesh.org/v${CHAOS_MESH_VERSION}/crd.yaml" \
+                -o "$OUT_DIR/crd/chaos_mesh_crd_${CHAOS_MESH_VERSION}.yaml"
+
+              echo "### Adding helm repo"
+              helm repo add --force-update chaos-mesh https://charts.chaos-mesh.org
+
+              echo "### Helm template chaos-mesh"
+              outFile="$OUT_DIR/chaos_mesh_${CHAOS_MESH_VERSION}.yaml"
+              dnsImage="${BUILD_REGISTRY}/${CHAOS_MESH_COREDNS#*\/}"
+              # CDaaSContainerDeploy task does not intercept this one because it's not deployed right away
+              pauseImage="${RUNTIME_REGISTRY}/${PAUSE_IMAGE#*\/}"
+              printf "### Inputs:\n > image registry: '%s' \n > chaos dns image: '%s' \n > pause image: '%s' \n\n" "$BUILD_REGISTRY" "$dnsImage" "$pauseImage"
+              helm template "chaos-mesh/chaos-mesh" \
+                --skip-crds \
+                --create-namespace \
+                --namespace "${K8S_NAMESPACE}" \
+                --set images.registry="$BUILD_REGISTRY" \
+                --set dnsServer.image="$dnsImage" \
+                --set controllerManager.podChaos.podFailure.pauseImage="$pauseImage" \
+                --values "$VALUES_FILE" > "$outFile"
+
+        - task: PublishBuildArtifacts@1
+          displayName: "Publish k8s templates"
+          inputs:
+            PathtoPublish: "${{ variables.checkoutPath }}/out/chaos-mesh"
+            ArtifactName: "chaos-mesh-manifests"
+            publishLocation: "Container"

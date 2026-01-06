@@ -1,0 +1,69 @@
+parameters:
+  - name: azCommand
+    type: object
+    displayName: Command to Run
+    default:
+      - az account subscription show
+  - name: agent
+    type: string
+    displayName: Agent Pool
+    default: CDaaSLinuxCloudNP
+    values:
+      - ubuntu-latest
+      - CDaaSLinuxCloudNP
+      - CDaaSLinuxCloudP
+  - name: oidcServiceConnection
+    type: string
+    displayName: OIDC Service Connection
+  - name: subscriptionId
+    type: string
+    displayName: Subscription Id
+  - name: buildTags
+    displayName: Build Tags
+    type: string
+    default: ' '
+  - name: environment
+    displayName: Environment
+    type: string
+    default: nonprod
+    values:
+      - nonprod
+      - prod
+
+stages:
+  - ${{ if or(and(eq(parameters.environment, 'nonprod'), ne(parameters.buildTags, ' ')), eq(parameters.environment, 'prod')) }}:
+      - template: stages/build-tags-stage.yaml
+        parameters:
+          buildTags: ${{ parameters.buildTags }}
+          environment: ${{ parameters.environment }}
+          dependsOn: []
+
+  - stage: run_command
+    displayName: Run AZ command
+    jobs:
+      - job: run_az_command
+        displayName: Run AZ Command
+        ${{ if eq(parameters.agent, 'CDaaSLinuxCloudNP') }}:
+          pool: CDaaSLinuxCloudNP
+        ${{ else }}:
+          ${{ if eq(parameters.agent, 'CDaaSLinuxCloudP') }}:
+            pool: CDaaSLinuxCloudP
+          ${{ else }}:
+            pool:
+              vmImage: ubuntu-latest
+        steps:
+          - checkout: none
+          - ${{ each cmd in parameters.azCommand }}:
+            - task: AzureCLI@2
+              displayName: Run Command
+              inputs:
+                visibleAzLogin: false
+                azuresubscription: ${{ parameters.oidcServiceConnection }}
+                scriptType: "bash"
+                scriptLocation: "inlineScript"
+                addSpnToEnvironment: true
+                inlineScript: |
+                  #!/bin/bash -x
+                  az account set --subscription "${{ parameters.subscriptionId }}"
+                  echo "Executing command: '${{ cmd }}'"
+                  ${{ cmd }}

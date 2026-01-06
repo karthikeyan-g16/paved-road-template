@@ -1,0 +1,50 @@
+parameters:
+  - name: pipelineDefinitionId
+    type: number
+  - name: pipelineTag
+    type: string
+  - name: timesleepinMinutes
+    type: number
+    default: 5
+  - name: timeoutInMinutes
+    type: number
+    default: 60
+
+stages:
+  - stage: QueueTag
+    displayName: Pipeline Queue Tag Check
+    jobs:
+      - job: QueueTag
+        displayName: Queue Tag Job
+        timeoutInMinutes: ${{ parameters.timeoutInMinutes }}
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: Bash@3
+            name: 'checkPreviousPipelineRun'
+            displayName: 'Check previous pipeline run status'
+            env:
+              AZURE_DEVOPS_EXT_PAT: $(System.AccessToken)
+            inputs:
+              targetType: 'inline'
+              script: |
+                # Login to Azure DevOps Extension is happening automatically using ENV AZURE_DEVOPS_EXT_PAT which is set above
+                # Set default Azure DevOps organization and project
+                az devops configure --defaults project=IngOne --use-git-aliases true
+                pipelineTag="${{ parameters.pipelineTag }}"
+                pipelineDefinitionId="${{ parameters.pipelineDefinitionId }}"
+                timesleepinMinutes="${{ parameters.timesleepinMinutes }}"
+                while true; do
+                  # Check if there is an in-progress pipeline run with the specified tag
+                  previousFULL=$(az pipelines runs list --pipeline-ids "$pipelineDefinitionId" --status inProgress --tags "$pipelineTag" --query "[0].id" -o tsv)
+                  previous=$(echo "$previousFULL" | awk '{print $1}')
+                  if [ -z "$previous" ]; then
+                    # No previous in-progress run found, exit loop
+                    echo "No previous in-progress run found with tag '$pipelineTag'."
+                    echo "##vso[build.addbuildtag]$pipelineTag"
+                    break
+                  else
+                    echo "Previous in-progress run $previous found with tag '$pipelineTag': Sleeping for ${{ parameters.timesleepinMinutes }} minutes..."
+                    sleep "$((timesleepinMinutes * 60))"
+                  fi
+                done

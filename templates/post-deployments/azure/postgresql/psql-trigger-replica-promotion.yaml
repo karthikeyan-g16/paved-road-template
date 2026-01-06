@@ -1,0 +1,102 @@
+parameters:
+  - name: serviceConnection
+    type: string
+  - name: agentPool
+    type: string
+  - name: subscriptionId
+    type: string
+  - name: primaryServerName
+    displayName: Primary Server Name
+    type: string
+  - name: secondaryServerName
+    displayName: Secondary Server Name
+    type: string
+  - name: primaryResourceGroupName
+    displayName: Primary Resource Group Name
+    type: string
+  - name: secondaryResourceGroupName
+    displayName: Secondary Resource Group Name
+    type: string
+  - name: promoteMode
+    displayName: Promote Mode
+    type: string
+    default: switchover
+    values:
+      - standalone
+      - switchover
+  - name: promoteOption
+    displayName: Promote Option
+    type: string
+    default: planned
+    values:
+      - forced
+      - planned
+  - name: dependsOn
+    type: object
+    default: []
+
+stages:
+  - stage: postgresql_promote_${{ replace(lower(parameters.secondaryServerName), '-', '_') }}
+    displayName: "Perform Replica Promotion"
+    dependsOn: ${{ parameters.dependsOn }}
+    jobs:
+      - job: perform_promotion
+        displayName: "Perform Replica Promotion"
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: AzureCLI@2
+            name: check_primary
+            displayName: "Check Assigned Replica Server"
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              visibleAzLogin: false
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                #!/bin/bash -x
+                # Set Subscription
+                az account set --subscription "${{ parameters.subscriptionId }}"
+                echo "CHECKING REPLICA ..."
+                az postgres flexible-server replica list --name ${{ parameters.primaryServerName }} --resource-group ${{ parameters.primaryResourceGroupName }} --query "[].{name:name, state:state, replicationRole:replicationRole}"
+          - task: AzureCLI@2
+            name: perform_promotion
+            displayName: Perform Secondary promotion
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              visibleAzLogin: false
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                #!/bin/bash -xe
+                # Set Subscription
+                az account set --subscription "${{ parameters.subscriptionId }}"
+                echo "PERFORMING PROMOTION OF ${{ parameters.secondaryServerName }}..."
+                az postgres flexible-server replica promote  --resource-group ${{ parameters.secondaryResourceGroupName }} --name ${{ parameters.secondaryServerName }} --promote-mode ${{ parameters.promoteMode }} --promote-option ${{ parameters.promoteOption }} --yes
+                exit_code=$?
+                if [ $exit_code -eq 0 ]; then
+                    echo "Successfully performed the promotion operation"
+                else
+                    echo "Error: Command failed with exit code $exit_code"
+                    exit $exit_code
+                fi
+
+                echo "Allow some time for promotion action to take effect..."
+                sleep 300
+          - task: AzureCLI@2
+            name: check_new_primary
+            displayName: "Check New Replica"
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              visibleAzLogin: false
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                #!/bin/bash -x
+                # Set Subscription
+                az account set --subscription "${{ parameters.subscriptionId }}"
+                echo "CHECKING NEWLY ASSIGNED REPLICA..."
+                az postgres flexible-server replica list --name ${{ parameters.secondaryServerName }} --resource-group ${{ parameters.secondaryResourceGroupName }} --query "[].{name:name, state:state, replicationRole:replicationRole}"
+
+                echo "Allow some time for promotion to complete"
+                sleep 300

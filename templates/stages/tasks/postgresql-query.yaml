@@ -1,0 +1,27 @@
+parameters:
+  - name: databaseServer
+    type: string
+    displayName: The database server DNS endpoint or IP address
+  - name: databaseName
+    type: string
+    displayName: The name of the database to run the query against
+  - name: databaseUser
+    type: string
+    displayName: The database user to connect as
+  - name: databasePassword
+    type: string
+    displayName: The database password to connect with
+  - name: sqlQuery
+    type: string
+    displayName: The SQL query to run
+
+steps:
+  - task: Bash@3
+    displayName: Run SQL Command
+    env:
+      PGPASSWORD: ${{ parameters.databasePassword }}
+    inputs:
+      targetType: inline
+      script: |
+        #!/bin/bash -x
+        psql -h ${{ parameters.databaseServer }} -d ${{ parameters.databaseName }} -U ${{ parameters.databaseUser }} -e -c "${{ parameters.sqlQuery }}"

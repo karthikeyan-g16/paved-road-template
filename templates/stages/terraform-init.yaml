@@ -1,0 +1,210 @@
+parameters:
+  - name: serviceConnection
+    type: string
+  - name: cloudProvider
+    type: string
+    default: "azure"
+    values:
+      - "azure"
+      - "gcp"
+  - name: subscriptionId
+    type: string
+  - name: sourceDir
+    type: string
+  - name: terraformVersion
+    type: string
+    default: "1.14.0"
+  - name: artifactName
+    type: string
+    default: "pavedRoadArtifact"
+  - name: environmentName
+    type: string
+  - name: insertProviders
+    type: boolean
+    default: false
+  - name: checkForExistingResources
+    type: boolean
+    default: false
+  - name: additionalInitArguments
+    type: string
+    default: " "
+  - name: additionalPlanArguments
+    type: string
+    default: " "
+  - name: variableFile
+    type: string
+    default: ""
+  - name: dependsOn
+    type: object
+    default: []
+  - name: agentPool
+    displayName: Agent Pool
+    type: string
+    default: CDaaSLinuxCloudNP
+    values:
+      - CDaaSLinuxCloudNP
+      - CDaaSLinuxCloudP
+      - LinuxVNextCloudNP
+  - name: stageIdentifier
+    displayName: "Stage Identifier"
+    type: string
+    default: ""
+
+stages:
+  - stage: init_terraform_${{ replace(lower(parameters.environmentName), '-', '_') }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}
+    displayName: Initialize Terraform ${{ parameters.environmentName }} ${{ parameters.stageIdentifier }}
+    dependsOn: ${{ parameters.dependsOn }}
+    jobs:
+      - ${{ if eq(parameters.cloudProvider, 'azure') }}:
+          - job: prepare_subscription
+            displayName: Prepare Subscription
+            steps:
+              - task: AzureCLI@2
+                displayName: Enable required providers
+                env:
+                  SRCDIR: "$(System.DefaultWorkingDirectory)/${{ parameters.sourceDir }}"
+                inputs:
+                  azureSubscription: "${{ parameters.serviceConnection }}"
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  failOnStandardError: false
+                  visibleAzLogin: false
+                  inlineScript: |
+                    # Set Subscription
+                    az account set --subscription "${{ parameters.subscriptionId }}"
+
+                    echo "### Checking if aks or observability/mdpl-infra paved road is used"
+                    egrep -ri '"https://.*/packages/(k8s-aks|aks-overlay|observability|mdpl-infra)/versions/.*"' "$SRCDIR"
+                    if [ $? -ne 0 ]; then
+                      echo "### AKS Or Observability/mdpl-infra paved road not used, nothing to do."
+                      exit 0
+                    fi
+
+                    shouldStop="no"
+                    computeProviderState=$(az provider show -n Microsoft.Compute --query 'registrationState' | tr -d '"' | tr '[:upper:]' '[:lower:]')
+                    if [ "$computeProviderState" != "registered" ]; then
+                      az provider register -n Microsoft.Compute
+                      shouldStop="yes"
+
+                      echo "##vso[task.logissue type=error;]The Microsoft.Compute registration state is: $computeProviderState"
+                      echo "##[error]We are registering the provider. Stopping pipeline because provider registration will take a long time."
+                    else
+                      echo "Microsoft.Compute provider is already registered."
+                    fi
+
+                    monitorProviderState=$(az provider show -n Microsoft.Monitor --query 'registrationState' | tr -d '"' | tr '[:upper:]' '[:lower:]')
+                    if [ "$monitorProviderState" != "registered" ]; then
+                      az provider register -n Microsoft.Monitor
+                      shouldStop="yes"
+
+                      echo "##vso[task.logissue type=error;]The Microsoft.Monitor registration state is: $monitorProviderState"
+                      echo "##[error]We are registering the provider. Stopping pipeline because provider registration will take a long time."
+                    else
+                      echo "Microsoft.Monitor provider is already registered."
+                    fi
+
+                    computeEncryptionFeatureState=$(az feature show --name EncryptionAtHost --namespace Microsoft.Compute --query 'properties.state' | tr -d '"' | tr '[:upper:]' '[:lower:]')
+                    if [ "$computeEncryptionFeatureState" != "registered" ]; then
+                      az feature register --name EncryptionAtHost --namespace Microsoft.Compute
+                      shouldStop="yes"
+
+                      echo "##vso[task.logissue type=error;]The EncryptionAtHost feature registration state is: $computeEncryptionFeatureState"
+                      echo "##[error]We are registering the feature. Stopping pipeline because feature registration will take a long time."
+                    else
+                      echo "EncryptionAtHost feature is already registered."
+                    fi
+
+                    if [ "$shouldStop" = "yes" ]; then
+                      echo "##vso[task.complete result=Failed;]"
+                    fi
+
+      - deployment:
+        environment: ${{ parameters.environmentName }}
+        pool:
+          vmImage: ubuntu-latest
+        ${{ if eq(parameters.cloudProvider, 'azure') }}:
+          dependsOn: ["prepare_subscription"]
+        displayName: Initialize Terraform
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - checkout: paved-road-templates
+
+                - ${{ if eq(parameters.insertProviders, true) }}:
+                    - script: |
+                        cd $(Build.SourcesDirectory)/$(Build.Repository.Name)/${{ parameters.sourceDir }}
+                        echo "Checking if a providers.tf exists in $(Build.SourcesDirectory)/$(Build.Repository.Name)/${{ parameters.sourceDir }} "
+                        if [ -f $(Build.SourcesDirectory)/$(Build.Repository.Name)/${{ parameters.sourceDir }}/providers.tf ]
+                        then
+                          echo "$(Build.SourcesDirectory)/$(Build.Repository.Name)/${{ parameters.sourceDir }}/providers.tf exists"
+                          ls $(Build.SourcesDirectory)/$(Build.Repository.Name)/${{ parameters.sourceDir }}/providers.tf
+                          echo "The providers.tf file provided by consumers is being used."
+                        else
+                          echo "$(Build.SourcesDirectory)/$(Build.Repository.Name)/${{ parameters.sourceDir }}/providers.tf does not exist"
+                          echo "Adding a default providers.tf..."
+                          cp $(Build.SourcesDirectory)/P17031-paved-road-templates/templates/terraform/providers-${{ parameters.cloudProvider }}.tf $(Build.SourcesDirectory)/$(Build.Repository.Name)/${{ parameters.sourceDir }}/providers.tf
+                          echo "Done adding a providers.tf"
+                          echo "Showing files under $(Build.SourcesDirectory)/$(Build.Repository.Name)/${{ parameters.sourceDir }}/ ..."
+                          ls
+                        fi
+                      displayName: Insert Generic Paved Roads providers.tf if it does not exist
+
+                - ${{ if eq(parameters.insertProviders, false) }}:
+                    - script: |
+                        cd $(Build.SourcesDirectory)/$(Build.Repository.Name)/${{ parameters.sourceDir }}
+                        echo "Checking if a providers.tf exists in $(Build.SourcesDirectory)/$(Build.Repository.Name)/${{ parameters.sourceDir }} "
+                        if [ -f $(Build.SourcesDirectory)/$(Build.Repository.Name)/${{ parameters.sourceDir }}/providers.tf ]
+                        then
+                          echo "$(Build.SourcesDirectory)/$(Build.Repository.Name)/${{ parameters.sourceDir }}/providers.tf exists"
+                          ls $(Build.SourcesDirectory)/$(Build.Repository.Name)/${{ parameters.sourceDir }}/providers.tf
+                          echo "The providers.tf file provided by consumers is being used."
+                        else
+                          echo "$(Build.SourcesDirectory)/$(Build.Repository.Name)/${{ parameters.sourceDir }}/providers.tf does not exist"
+                          echo "ERROR: The providers.tf configuration file is missing from your Terraform project. Please ensure that you either add the providers.tf file or enable the insertProvider functionality to use the Generic Paved Road Providers."
+                          echo "Showing files under $(Build.SourcesDirectory)/$(Build.Repository.Name)/${{ parameters.sourceDir }}/ ..."
+                          ls
+                          exit 1
+                        fi
+                      displayName: Insert Generic Paved Roads providers is disabled
+
+                - script: |
+                    echo "machine pkgs.dev.azure.com password $(System.AccessToken)" > $HOME/.netrc
+                  displayName: Preparing .netrc file for authentication with Artifact Feed
+
+                - task: INGTerraformIaC@2
+                  displayName: "Install terraform"
+                  inputs:
+                    serviceConnectionType: "oidcServiceConnection"
+                    oidcServiceConnectionEndpoint: ${{ parameters.serviceConnection }}
+                    action: "Install"
+                    terraformVersion: ${{ parameters.terraformVersion }}
+
+                - task: INGTerraformIaC@2
+                  displayName: InitBundle - create terraform bundle and publish it as artifact
+                  inputs:
+                    serviceConnectionType: "oidcServiceConnection"
+                    oidcServiceConnectionEndpoint: "${{ parameters.serviceConnection }}"
+                    action: "InitBundle"
+                    scriptPath: "$(Build.SourcesDirectory)/$(Build.Repository.Name)/${{ parameters.sourceDir }}"
+                    initBundleArtifactName: "${{ parameters.artifactName }}"
+                    additionalArguments: ${{ parameters.additionalInitArguments }}
+
+
+  - ${{ if and(parameters.checkForExistingResources, eq(parameters.cloudProvider, 'azure')) }}:
+    - template: check-for-existing-resources.yaml
+      parameters:
+        serviceConnection: ${{ parameters.serviceConnection }}
+        subscriptionId: ${{ parameters.subscriptionId }}
+        sourceDir: ${{ parameters.sourceDir }}
+        terraformVersion: ${{ parameters.terraformVersion }}
+        artifactName: ${{ parameters.artifactName }}
+        environmentName: ${{ parameters.environmentName }}
+        insertProviders: ${{ parameters.insertProviders }}
+        additionalPlanArguments: ${{ parameters.additionalPlanArguments }}
+        variableFile: ${{ parameters.variableFile }}
+        agentPool: ${{ parameters.agentPool }}
+        cloudProvider: ${{ parameters.cloudProvider }}
+        stageIdentifier: ${{ parameters.stageIdentifier }}

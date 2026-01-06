@@ -1,0 +1,38 @@
+repos:
+  # Check the styles of JSON, XML, .py files and the proper format of tests and non visible characters
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.5.0
+    hooks:
+      - id: check-case-conflict
+      - id: check-added-large-files
+      - id: debug-statements
+      - id: check-yaml
+        args: [--allow-multiple-documents]
+        exclude: azure/aks-overlay/tests/k8s-resources/deployment
+      - id: check-xml
+      - id: pretty-format-json
+        args:
+          - --autofix
+          - --indent=4
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: requirements-txt-fixer
+      - id: mixed-line-ending
+        args:
+          - --fix=lf
+      - id: check-executables-have-shebangs
+
+  # Check helm charts
+  - repo: https://github.com/gruntwork-io/pre-commit
+    rev: v0.1.23
+    hooks:
+      - id: helmlint
+
+  - repo: https://github.com/codespell-project/codespell
+    rev: v2.3.0
+    hooks:
+      - id: codespell
+        exclude: templates/post-deployments/azure/aks/aks-touchmesh-integration-deploy.yaml
+        name: codespell
+        description: Checks for common misspellings in text files. The -w flag will actually implement the changes recommended by codespell. Running without the -w flag is the same as doing a dry run. It is recommended to run this with the -i or --interactive flag.
+        entry: codespell

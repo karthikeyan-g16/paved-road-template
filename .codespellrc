@@ -1,0 +1,5 @@
+[codespell]
+skip = *.drawio,*.jpg,*.jpeg,*.png,*.pyc,*.rego,*.whl,*.pdf,*.js,*.css
+ignore-words-list = aks
+count = false
+quiet-level = 3

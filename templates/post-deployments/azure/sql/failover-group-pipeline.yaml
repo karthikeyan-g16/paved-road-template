@@ -1,0 +1,109 @@
+parameters:
+  - name: serviceConnection
+    displayName: Service Connection
+    type: string
+  - name: subscriptionId
+    displayName: Azure Subscription ID
+    type: string
+  - name: failovergroupName
+    displayName: Failover Group Name
+    type: string
+  - name: secondaryServerName
+    displayName: Secondary SQL Server
+    type: string
+  - name: secondaryResourceGroupName
+    displayName: Secondary Resource Group Name
+    type: string
+  - name: agentPool
+    displayName: Agent Pool
+    type: string
+    default: CDaaSLinuxCloudNP
+    values:
+      - CDaaSLinuxCloudNP
+      - CDaaSLinuxCloudP
+      - LinuxVNextCloudNP
+
+stages:
+  - stage: check_fg_primary
+    displayName: "Check Assigned Primary Server"
+    jobs:
+      - job: check_fg_primary
+        displayName: "Check Assigned Primary Server"
+        pool: ${{ parameters.agentPool }}
+        steps:
+          - task: AzureCLI@2
+            name: check_primary
+            displayName: "Check Assigned Primary Server"
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              visibleAzLogin: false
+              inlineScript: |
+                #!/bin/bash -x
+
+                # Set Subscription
+                az account set --subscription "${{ parameters.subscriptionId }}"
+
+                echo "CHECKING ASSIGNED PRIMARY OF FAILOVER GROUP..."
+                az sql failover-group show --name ${{ parameters.failovergroupName }} --server ${{ parameters.secondaryServerName }} --resource-group ${{ parameters.secondaryResourceGroupName }}
+
+
+  - stage: perform_failover
+    displayName: "Perform Failover"
+    jobs:
+      - job: perform_failover
+        displayName: "Perform Failover"
+        pool: ${{ parameters.agentPool }}
+        steps:
+          - task: AzureCLI@2
+            name: perform_failover
+            displayName: Perform Failover to Secondary
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              visibleAzLogin: false
+              inlineScript: |
+                #!/bin/bash -x
+
+                set -e
+
+                # Set Subscription
+                az account set --subscription "${{ parameters.subscriptionId }}"
+
+                echo "PERFORMING FAILOVER..."
+                az sql failover-group set-primary --tpbff --name ${{ parameters.failovergroupName}} --server ${{ parameters.secondaryServerName }} --resource-group  ${{ parameters.secondaryResourceGroupName}}
+
+                exit_code=$?
+
+                if [ $exit_code -eq 0 ]; then
+                    echo "Successfully performed failover"
+                else
+                    echo "Error: Command failed with exit code $exit_code"
+                    exit $exit_code
+                fi
+
+  - stage: check_new_primary
+    displayName: "Check New Primary"
+    jobs:
+      - job: check_new_primary
+        displayName: "Check New Primary"
+        pool: ${{ parameters.agentPool }}
+        steps:
+          - task: AzureCLI@2
+            name: check_new_primary
+            displayName: "Check New Primary"
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              visibleAzLogin: false
+              inlineScript: |
+                #!/bin/bash -x
+
+                # Set Subscription
+                az account set --subscription "${{ parameters.subscriptionId }}"
+
+                echo "CHECKING NEWLY ASSIGNED PRIMARY OF FAILOVER GROUP..."
+                az sql failover-group show --name ${{ parameters.failovergroupName }} --server ${{ parameters.secondaryServerName }} --resource-group ${{ parameters.secondaryResourceGroupName }}

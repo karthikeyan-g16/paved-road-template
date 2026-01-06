@@ -1,0 +1,33 @@
+parameters:
+  - name: serviceConnection
+    type: string
+  - name: environmentName
+    type: string
+  - name: agentPool
+    displayName: Agent Pool
+    type: string
+    default: CDaaSLinuxCloudNP
+    values:
+      - CDaaSLinuxCloudNP
+      - CDaaSLinuxCloudP
+      - LinuxVNextCloudNP
+
+stages:
+  - stage: break_lease_terraform_${{ replace(lower(parameters.environmentName), '-', '_') }}
+    displayName: Break Lease of Terraform Module
+    jobs:
+      - deployment:
+        environment: ${{ parameters.environmentName }}
+        displayName: Break Lease of Terraform Module
+        pool: ${{ parameters.agentPool }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: INGTerraformIaC@2
+                  displayName: Break Lease
+                  inputs:
+                    serviceConnectionType: "oidcServiceConnection"
+                    oidcServiceConnectionEndpoint: ${{ parameters.serviceConnection }}
+                    action: "BreakLease"
+                    additionalArguments: "-no-color"

@@ -1,0 +1,80 @@
+parameters:
+- name: serviceConnection
+  type: string
+- name: subscriptionId
+  type: string
+- name: environmentName
+  type: string
+- name: aksResourceGroup
+  type: string
+- name: aksName
+  type: string
+- name: agentPool
+  type: string
+
+stages:
+- stage: Remove_Observability
+  displayName: "Remove Observability Platform"
+  jobs:
+    - deployment: remove_observability
+      displayName: "Remove Observability to AKS"
+      environment: "${{ parameters.environmentName }}"
+      pool: ${{ parameters.agentPool }}
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - task: DownloadBuildArtifacts@1
+                inputs:
+                  buildType: 'current'
+                  downloadType: 'specific'
+                  downloadPath: '$(Pipeline.Workspace)'
+
+              - task: AzureCLI@2
+                displayName: Remove Observability
+                env:
+                  AKS_NAME: ${{ parameters.aksName }}
+                  RG_NAME: ${{ parameters.aksResourceGroup }}
+                  KUBECONFIG: $(Pipeline.Workspace)/.kube/config
+                inputs:
+                  azureSubscription: ${{ parameters.serviceConnection }}
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  visibleAzLogin: false
+                  inlineScript: |
+                    # Set Subscription
+                    az account set --subscription "${{ parameters.subscriptionId }}"
+
+                    AKS_POWER_STATE=$(az aks show -n "$AKS_NAME" -g "$RG_NAME" --query "powerState" -o tsv)
+
+                    if [[ "$AKS_POWER_STATE" == "Running" ]]; then
+                      printf "\n#### State of %s is %s" "$AKS_NAME" "$AKS_POWER_STATE"
+                    else
+                      az aks start -n "$AKS_NAME" -g "$RG_NAME"
+                      printf "\n#### Starting %s cluster\n" "$AKS_NAME"
+                    fi
+
+                    printf "\n#### Getting k8s credentials\n"
+                    printf "\n#### Using KUBECONFIG=%s\n" "$KUBECONFIG"
+                    az aks get-credentials --overwrite-existing \
+                        --context "$AKS_NAME" \
+                        --resource-group "$RG_NAME" \
+                        --name "$AKS_NAME"
+                    kubelogin convert-kubeconfig -l azurecli
+                    kubectl config use-context "$AKS_NAME"
+
+                    printf "### Delete Observability Resources\n"
+                    kubectl delete all --all-namespaces --selector=app.kubernetes.io/instance=cloud-monitoring
+
+                    namespaces=("monitoring")
+
+                    printf "### Delete namespaces\n"
+                    for namespace in "${namespaces[@]}"; do
+
+                        if kubectl get namespace "$namespace" &> /dev/null; then
+                          kubectl delete namespace "$namespace"
+                          echo "Namespace '$namesapce' deleted"
+                        else
+                          echo "Namespace '$namespace' does not exist"
+                        fi
+                    done

@@ -1,0 +1,155 @@
+parameters:
+  - name: serviceConnection
+    type: string
+  - name: listOfAcls
+    type : object
+    default:
+    -  <containername>:<folderpath>:user:<userid/identityid>:rwx,user:<userid2/identityid2>:r-x,user:<userid3/identityid3>:rw-,group:<groupid>:rwx
+    -  <containername>:<folderpath2>:group:<groupid>:rwx,user:<userid/identityid>:r-x,user:<userid2/identityid2>:rwx
+  - name: aclAction
+    displayName: Acl action
+    type: string
+    default: set
+    values:
+      - set
+      - set-recursive
+      - update-recursive
+      - remove-recursive
+  - name: subscriptionId
+    type: string
+  - name: storageAccountName
+    type: string
+  - name: standardAcl
+    displayName: standard acl that will be used for the superuser, supergroup, mask and other when using the SET commands
+    type: string
+    default: "user::rwx,group::r-x,mask::rwx,other::---"
+  - name: addDefault
+    displayName: add the same ACL as with default access
+    type: boolean
+    default: True
+  - name: dependsOn
+    type: object
+    default: []
+
+steps:
+  - task: AzureCLI@2
+    name: set_acl_on_adls
+    displayName: "Set ACLs on Azure Data Lake Storage Gen2"
+    inputs:
+      azureSubscription: ${{ parameters.serviceConnection }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      visibleAzLogin: false
+      inlineScript: |
+        # Set Subscription and storage account
+        az account set --subscription "${{ parameters.subscriptionId }}"
+
+        # Needed for tput cols
+        export TERM=xterm
+
+        fancy_echo() {
+          local str="$1"
+          local width=$(tput cols)
+
+          # Print top border
+          printf '=%.0s' $(seq 1 $width)
+          echo
+
+          # Print center
+          printf "$str"
+          echo
+
+          # Print bottom border
+          printf '=%.0s' $(seq 1 $width)
+          echo
+        }
+
+        # Get Subscription ID
+        subscriptionId=$(az account show --query id -o tsv)
+        fancy_echo "Subscription ID set: $subscriptionId"
+
+        # Set Storage Account variable from parameter
+        storageAccountName="${{ parameters.storageAccountName }}"
+        fancy_echo "Storage Account Name: $storageAccountName"
+
+        # Make sure store account can connect privately
+        export no_proxy="blob.core.windows.net,dfs.core.windows.net,privatelink.blob.core.windows.net"
+
+        fancy_echo "Setting ACLs on the specified folder paths"
+
+        # Convert the listOfAcls parameter to a space-separated string
+        acl_array="${{join(';',parameters.listOfAcls)}}"
+        listOfAcls=$(echo $acl_array| tr ';' '\t') # Bash array needs strings with spaces.
+
+        for entry in ${listOfAcls[@]}
+        do
+          echo "Processing ACL entry: $entry"
+          containerName=$(echo $entry | cut -d':' -f1)
+          folderPath=$(echo $entry | cut -d':' -f2)
+          acl=$(echo $entry | cut -d':' -f3-)
+
+          # When the folder is empty, set it to / for root
+          if [ -z "$folderPath" ]; then
+            folderPath="/"
+          fi
+
+          # For the set operations we also need to add the default superuser, supergroup, mask and other.
+          if [[ ${{ parameters.aclAction }} == *"set"* ]]; then
+            acl="$acl,${{ parameters.standardAcl }}"
+          fi
+
+          # For remove-recursive, strip permissions from the ACL entries
+          if [[ ${{ parameters.aclAction }} == "remove-recursive" ]]; then
+            acl=$(echo $acl | sed 's/:rwx//g' | sed 's/:r-x//g' | sed 's/:r--//g' | sed 's/:rw-//g' | sed 's/:---//g' | sed 's/:-wx//g'| sed 's/:--x//g')
+          fi
+
+          fancy_echo "Showing ACL on container: $containerName, folder: $folderPath"
+
+          az storage fs access show \
+            --account-name "$storageAccountName" \
+            --file-system "$containerName" \
+            --path "$folderPath" \
+            --auth-mode login
+
+          fancy_echo "Performing ${{ parameters.aclAction }} on ACL: $acl on container: $containerName, folder: $folderPath"
+
+          az storage fs access ${{ parameters.aclAction }} \
+            --account-name "$storageAccountName" \
+            --file-system "$containerName" \
+            --path "$folderPath" \
+            --acl "$acl" \
+            --auth-mode login
+
+          # Add default acl if the user wants to add the same acl as default
+          if [[ ${{ parameters.addDefault }} == "True" ]]; then
+            # Initialize an empty string for the default ACLs
+            defaultAcl=""
+
+            # Split the ACL string into an array
+            IFS=',' read -r -a aclArray <<< "$acl"
+            for entry in "${aclArray[@]}"
+            do
+              defaultAcl+="default:$entry,"
+            done
+
+            # Remove the trailing comma
+            defaultAcl=${defaultAcl%,}
+
+            fancy_echo "Performing ${{ parameters.aclAction }} for Default ACL: $defaultAcl on container: $containerName, folder: $folderPath"
+
+            az storage fs access ${{ parameters.aclAction }} \
+              --account-name "$storageAccountName" \
+              --file-system "$containerName" \
+              --path "$folderPath" \
+              --acl "$defaultAcl" \
+              --auth-mode login
+          fi
+
+          fancy_echo "Showing ACL on container: $containerName, folder: $folderPath"
+
+          az storage fs access show \
+            --account-name "$storageAccountName" \
+            --file-system "$containerName" \
+            --path "$folderPath" \
+            --auth-mode login
+        done

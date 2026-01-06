@@ -1,0 +1,65 @@
+# Pipeline to scan container images.
+# Images are pulled from public registry, scanned and pushed to OnePipeline ACR.
+# Scan results are published to this pipeline.
+parameters:
+
+  - name: prismaServiceConnection
+    displayName: Prisma Service Connection
+    type: string
+
+  # We need to scan container images with CDaaS task
+  # but that can only do one image at the time
+  # so we need to have the list ready at compile time to template the pipeline
+  - name: image
+    displayName: Image
+    type: object
+    default:
+        name: ""
+        whitelist: ""
+
+  - name: buildAcr
+    displayName: ACR (IRG)
+    type: string
+
+  - name: buildAcrWriteEndpoint
+    displayName: ACR (IRG) Write Endpoint
+    type: string
+
+jobs:
+  - job: scan_${{ replace(replace(replace(replace(parameters.image.name, '/', '_'), ':', '_'), '-', '_'), '.', '_') }}
+    steps:
+
+      - task: Docker@2
+        displayName: "Docker login ${{ parameters.buildAcr }}"
+        inputs:
+          containerRegistry: ${{ parameters.buildAcrWriteEndpoint }}
+          command: "login"
+
+      - task: Bash@3
+        displayName: Pull and tag ${{ parameters.image.name }}
+        inputs:
+          targetType: inline
+          script: |
+            img=${{ parameters.image.name }}
+            localImage="${{ lower(parameters.buildAcr) }}.azurecr.io/${img#*\/}"
+            docker pull ${img}
+
+            print "\n#### TAGGING as %s\n\n" "${localImage}"
+            docker tag ${img} "${localImage}"
+            echo "##vso[task.setvariable variable=localImage]${localImage}"
+
+      - task: CDaaSPrismaScanning@1
+        continueOnError: true
+        displayName: "Scan ${{ parameters.image.name }}"
+        inputs:
+          prismaEndpoint: ${{ parameters.prismaServiceConnection }}
+          fullImageNameAndTag: "$(localImage)"
+          whitelist: "${{ parameters.image.whitelist }}"
+
+      - task: Bash@3
+        displayName: Push ${{ parameters.image.name }}
+        inputs:
+          targetType: inline
+          script: |
+            img=${{ parameters.image.name }}
+            docker push "$(localImage)"

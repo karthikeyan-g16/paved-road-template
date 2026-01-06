@@ -1,0 +1,204 @@
+parameters:
+- name: serviceConnection
+  type: string
+- name: environmentName
+  type: string
+- name: buildAcr
+  type: string
+- name: buildAcrWriteEndpoint
+  type: string
+- name: prismaServiceConnection
+  type: string
+- name: aksResourceGroup
+  type: string
+- name: aksName
+  type: string
+- name: acrName
+  type: string
+- name: subscriptionId
+  type: string
+- name: cacheHelmChart
+  type: string
+  default: "false"
+- name: action
+  type: string
+  default: "deploy"
+- name: valuesPath
+  type: string
+- name: agentPool
+  type: string
+- name: nameSpace
+  type: string
+- name: helmImages
+  type: object
+  default:
+    - otel/opentelemetry-collector-contrib:0.118.0
+
+stages:
+- stage: otel_post_deployment
+  displayName: "Deploy OTEL Agent"
+  variables:
+    buildFolder: "$(System.DefaultWorkingDirectory)/otel-collector"
+  jobs:
+    - deployment: build_helm_images
+      displayName: "Build Helm Images"
+      environment: "${{ parameters.environmentName }}"
+      pool:
+        vmImage: "ubuntu-latest"
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - checkout: P17031-common-cloud-resources
+              - task: DownloadBuildArtifacts@0
+                inputs:
+                  buildType: 'current'
+                  artifactName: 'values'
+                  targetPath: '$(System.ArtifactsDirectory)/values/${{ parameters.valuesPath }}/otel-collector/values.yaml'
+
+              - task: Bash@3
+                displayName: Build helm template
+                env:
+                  OUTPUT_DIR: "${{ variables.buildFolder }}"
+                  NAMESPACE: ${{ parameters.nameSpace }}
+                  BUILD_ACR: ${{ parameters.buildAcr }}
+                  DEPLOYMENT_TYPE: "otel_post_deployment"
+                  HELM_CHART: $(System.DefaultWorkingDirectory)/helm-charts/self-hosted-grafana/cloud-monitoring-cluster/otel-collector
+                  VALUES_FILE: $(System.ArtifactsDirectory)/values/${{ parameters.valuesPath }}/otel-collector/values.yaml
+                inputs:
+                  targetType: inline
+                  script: |
+                    set -e
+                    mkdir -p "$OUTPUT_DIR"
+
+                    echo "Helm template Opentelemetry Collector"
+                    helm template cloud-monitoring-gateway "$HELM_CHART"  -f "$VALUES_FILE" \
+                      --namespace $NAMESPACE \
+                      --set image.repository="$BUILD_ACR".azurecr.io/opentelemetry-collector-contrib > "$OUTPUT_DIR/$DEPLOYMENT_TYPE.yaml"
+
+              - task: PublishBuildArtifacts@1
+                displayName: "Publish k8s templates"
+                inputs:
+                  PathtoPublish: "${{ variables.buildFolder }}"
+                  ArtifactName: "opentelemetry"
+                  publishLocation: "Container"
+
+    - deployment: publish_container_images
+      dependsOn: build_helm_images
+      condition: succeeded()
+      displayName: "Publish Container Images"
+      environment: "${{ parameters.environmentName }}"
+      pool:
+        vmImage: "ubuntu-latest"
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - task: DownloadBuildArtifacts@0
+                inputs:
+                  buildType: 'current'
+                  artifactName: 'values'
+                  targetPath:  "$(System.ArtifactsDirectory)/values/${{ parameters.valuesPath }}/whitelists/cloud-monitoring-whitelist.yaml"
+
+              - ${{ if and(eq(parameters.cacheHelmChart, 'false'), eq(parameters.action, 'deploy')) }}:
+                - template: publish-container-images.yaml
+                  parameters:
+                    buildAcr: ${{ parameters.buildAcr }}
+                    buildAcrWriteEndpoint: ${{ parameters.buildAcrWriteEndpoint }}
+                    prismaServiceConnection: "${{ parameters.prismaServiceConnection }}"
+                    whitelistFile: "$(System.ArtifactsDirectory)/values/${{ parameters.valuesPath }}/whitelists/cloud-monitoring-whitelist.yaml"
+                    images:
+                      - ${{ each image in parameters.helmImages }}:
+                        - "${{ image }}"
+
+- stage: deploy_otel_agent
+  dependsOn: otel_post_deployment
+  displayName: "Deploy OTEL agent post deployment"
+  condition: eq('${{ parameters.action }}', 'deploy')
+  jobs:
+    - deployment: otel_post_deployment
+      displayName: "Deploy OTEL agent post deployment to AKS"
+      environment: "${{ parameters.environmentName }}"
+      pool: ${{ parameters.agentPool }}
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - task: DownloadBuildArtifacts@1
+                inputs:
+                  buildType: 'current'
+                  downloadType: 'specific'
+                  downloadPath: '$(Pipeline.Workspace)'
+
+              - task: AzureCLI@2
+                displayName: Prepare AKS for deploy
+                env:
+                  AKS_NAME: ${{ parameters.aksName }}
+                  RG_NAME: ${{ parameters.aksResourceGroup }}
+                  K8S_FILES: $(Pipeline.Workspace)/opentelemetry
+                  K8S_NAMESPACE: ${{ parameters.nameSpace }}
+                  KUBECONFIG: $(Pipeline.Workspace)/.kube/config
+                inputs:
+                  azureSubscription: ${{ parameters.serviceConnection }}
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  visibleAzLogin: false
+                  inlineScript: |
+                    # Set Subscription
+                    az account set --subscription "${{ parameters.subscriptionId }}"
+
+                    AKS_POWER_STATE=$(az aks show -n "$AKS_NAME" -g "$RG_NAME" --query "powerState" -o tsv)
+
+                    if [[ "$AKS_POWER_STATE" == "Running" ]]; then
+                      printf "\n#### State of %s is %s" "$AKS_NAME" "$AKS_POWER_STATE"
+                    else
+                      az aks start -n "$AKS_NAME" -g "$RG_NAME"
+                      printf "\n#### Starting %s cluster\n" "$AKS_NAME"
+                    fi
+
+                    printf "\n#### Getting k8s credentials\n"
+                    printf "\n#### Using KUBECONFIG=%s\n" "$KUBECONFIG"
+                    az aks get-credentials --overwrite-existing \
+                        --context "$AKS_NAME" \
+                        --resource-group "$RG_NAME" \
+                        --name "$AKS_NAME"
+                    kubelogin convert-kubeconfig -l azurecli
+                    kubectl config use-context "$AKS_NAME"
+
+                    # Check if namespace exists create if not exist
+                    if kubectl get namespace "$K8S_NAMESPACE" &>/dev/null; then
+                      printf "\n#### Namespace '$K8S_NAMESPACE' already exist"
+                    else
+                      kubectl create namespace "$K8S_NAMESPACE"
+                      printf "\n#### Namespace '$K8S_NAMESPACE' created successfully"
+                    fi
+
+              - task: CDaaSContainerDeploy@5
+                displayName: 'Deploy otel-collector agent'
+                inputs:
+                  containerHostingPlatform: 'ichaServiceConnection'
+                  namespace: ${{ parameters.nameSpace }}
+                  armServiceEndpoint: ${{ parameters.serviceConnection }}
+                  aksResourceGroup: ${{ parameters.aksResourceGroup }}
+                  aksResourceName: ${{ parameters.aksName }}
+                  buildAcrEndpoint: "${{ parameters.buildAcrWriteEndpoint }}"
+                  acrRuntimeRegistryURL: "${{ parameters.acrName }}.azurecr.io"
+                  deploymentOrchestrator: 'kubectl'
+                  kubectlCommand: 'apply'
+                  kubectlArguments: '--filename $(Pipeline.Workspace)/opentelemetry '
+                  subscriptionId: ${{ parameters.subscriptionId }}
+
+              - task: CDaaSContainerDeploy@5
+                displayName: 'Check otel-collector agent'
+                inputs:
+                  containerHostingPlatform: 'ichaServiceConnection'
+                  namespace: ${{ parameters.nameSpace }}
+                  armServiceEndpoint: ${{ parameters.serviceConnection }}
+                  aksResourceGroup: ${{parameters.aksResourceGroup }}
+                  aksResourceName: ${{ parameters.aksName }}
+                  buildAcrEndpoint: "${{ parameters.buildAcrWriteEndpoint }}"
+                  acrRuntimeRegistryURL: "${{ parameters.acrName }}.azurecr.io"
+                  deploymentOrchestrator: 'kubectl'
+                  kubectlCommand: 'get'
+                  kubectlArguments: 'pod -n opentelemetry -o wide'
+                  subscriptionId: ${{ parameters.subscriptionId }}

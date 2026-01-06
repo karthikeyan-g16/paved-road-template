@@ -1,0 +1,25 @@
+trigger: none
+
+stages:
+  - stage: remove_dev_tags
+    displayName: Remove Dev Tags
+    jobs:
+      - job:
+        displayName: Remove Dev Tags
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            persistCredentials: true
+
+          - bash: |
+              git config user.email "public.cloud.pavedroads@ing.com"
+              git config user.name "Nebula Enablement"
+
+              echo "Looking for dev tags ("*-dev*")"
+              for tag in $(git tag --list "*-dev*"); do
+                echo "Found tag: $tag"
+                git push --delete origin "refs/tags/$tag"
+                echo "=================="
+              done
+            displayName: Remove all dev tags

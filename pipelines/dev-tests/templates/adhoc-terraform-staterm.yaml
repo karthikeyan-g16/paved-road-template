@@ -1,0 +1,72 @@
+## This template is for reference only and should not be used directly
+trigger: none
+parameters:
+  - name: cloudProvider
+    type: string
+    default: azure
+    values:
+      - azure
+      - gcp
+  - name: serviceConnection
+    type: string
+    default: "P17031-Federated-NonProd"
+  - name: subscriptionId
+    type: string
+    default: "af1ec423-9480-466d-a342-795af3540eb3"
+  - name: environmentName
+    type: string
+    default: P17031-dev-workspace-paved-road-templates-azure
+  - name: terraformVersion
+    type: string
+    default: "1.14.0"
+  - name: artifactName
+    type: string
+    default: pavedRoadArtifact
+  - name: sourceDir
+    type: string
+    default: "pipelines/dev-tests/terraform/azure"
+  - name: removeEverything
+    type: boolean
+    default: false
+  - name: insertProviders
+    type: boolean
+    default: true
+  - name: additionalArguments
+    type: string
+    default: " "
+  - name: buildTags
+    displayName: Build Tags
+    type: string
+    default: " "
+  - name: environment
+    type: string
+    default: nonprod
+    values:
+      - nonprod
+      - prod
+
+name: $(Date:yyyyMMdd)$(Rev:.r)_${{ parameters.cloudProvider }}_${{ parameters.environmentName }}
+
+resources:
+  repositories:
+  - repository: paved-road-templates
+    type: git
+    name: IngOne/P17031-paved-road-templates
+    ref: ${{ variables['Build.SourceBranch'] }}
+
+stages:
+
+- template: templates/adhoc-terraform-staterm.yaml@paved-road-templates
+  parameters:
+    serviceConnection: ${{ parameters.serviceConnection }}
+    sourceDir: ${{ parameters.sourceDir }}
+    terraformVersion: ${{ parameters.terraformVersion }}
+    artifactName: ${{ parameters.artifactName }}
+    environmentName: ${{ parameters.environmentName }}
+    insertProviders: ${{ parameters.insertProviders }}
+    cloudProvider: ${{ parameters.cloudProvider }}
+    subscriptionId: ${{ parameters.subscriptionId }}
+    additionalArguments: ${{ parameters.additionalArguments }}
+    buildTags: ${{ parameters.buildTags }}
+    environment: ${{ parameters.environment }}
+    removeEverything: ${{ parameters.removeEverything }}

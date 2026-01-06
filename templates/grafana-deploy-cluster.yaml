@@ -1,0 +1,131 @@
+parameters:
+- name: serviceConnection
+  type: string
+- name: environmentName
+  type: string
+- name: buildAcr
+  type: string
+- name: clientId
+  type: string
+- name: buildAcrWriteEndpoint
+  type: string
+- name: prismaServiceConnection
+  type: string
+- name: irgKeyvault
+  type: string
+- name: irgKeyVaultServiceConnection
+  type: string
+- name: aksResourceGroup
+  type: string
+- name: aksName
+  type: string
+- name: acrName
+  type: string
+- name: subscriptionId
+  type: string
+- name: keyVaultName
+  type: string
+- name: cacheHelmChart
+  type: string
+  default: "false"
+- name: action
+  type: string
+  default: "deploy"
+- name: lokiStorageAccountName
+  type: string
+- name: mimirStorageAccountName
+  type: string
+- name: tempoStorageAccountName
+  type: string
+- name: dnsName
+  type: string
+- name: valuesPath
+  type: string
+- name: agentPool
+  type: string
+
+stages:
+  - ${{ if eq(parameters.action, 'deploy') }}:
+      - stage: get_values
+        displayName: "Get values for helm charts"
+        jobs:
+          - deployment: get_values_yaml
+            displayName: "Get values"
+            environment: "${{ parameters.environmentName }}"
+            pool:
+              vmImage: "ubuntu-latest"
+            strategy:
+              runOnce:
+                deploy:
+                  steps:
+                    - checkout: self
+                    - task: CopyFiles@2
+                      displayName: "Copy values files from consumer repo"
+                      inputs:
+                        Contents: "${{ parameters.valuesPath }}/**"
+                        TargetFolder: "$(Build.ArtifactStagingDirectory)"
+
+                    - task: PublishBuildArtifacts@1
+                      inputs:
+                        pathToPublish: "$(Build.ArtifactStagingDirectory)"
+                        ArtifactName: "values"
+                        publishLocation: "Container"
+
+      - template: stages/prerequisites.yaml
+        parameters:
+          serviceConnection: ${{ parameters.serviceConnection}}
+          environmentName: "${{ parameters.environmentName }}"
+          aksResourceGroup: ${{ parameters.aksResourceGroup }}
+          aksName: ${{ parameters.aksName}}
+          valuesPath: ${{ parameters.valuesPath}}
+          agentPool: ${{ parameters.agentPool }}
+          dnsName: ${{ parameters.dnsName }}
+          keyVaultName: ${{ parameters.keyVaultName }}
+          subscriptionId: ${{ parameters.subscriptionId}}
+
+      - template: stages/monitoring-cluster.yaml
+        parameters:
+          action: ${{ parameters.action }}
+          environmentName: "${{ parameters.environmentName }}"
+          serviceConnection: ${{ parameters.serviceConnection}}
+          buildAcrWriteEndpoint: ${{ parameters.buildAcrWriteEndpoint }}
+          prismaServiceConnection: ${{ parameters.prismaServiceConnection }}
+          acrName: ${{ parameters.acrName }}
+          aksResourceGroup: ${{ parameters.aksResourceGroup }}
+          subscriptionId: ${{ parameters.subscriptionId}}
+          aksName: ${{ parameters.aksName}}
+          buildAcr: ${{ parameters.buildAcr }}
+          clientId: ${{ parameters.clientId }}
+          keyVaultName: ${{ parameters.keyVaultName }}
+          irgKeyvault: ${{ parameters.irgKeyvault }}
+          irgKeyVaultServiceConnection: ${{ parameters.irgKeyVaultServiceConnection }}
+          lokiStorageAccountName: ${{ parameters.lokiStorageAccountName }}
+          mimirStorageAccountName: ${{ parameters.mimirStorageAccountName }}
+          tempoStorageAccountName: ${{ parameters.tempoStorageAccountName }}
+          valuesPath: ${{ parameters.valuesPath}}
+          agentPool: ${{ parameters.agentPool }}
+
+      - template: stages/monitoring-gateway.yaml
+        parameters:
+          action: ${{ parameters.action }}
+          environmentName: "${{ parameters.environmentName }}"
+          serviceConnection: ${{ parameters.serviceConnection}}
+          buildAcrWriteEndpoint: ${{ parameters.buildAcrWriteEndpoint }}
+          prismaServiceConnection: ${{ parameters.prismaServiceConnection }}
+          acrName: ${{ parameters.acrName }}
+          aksResourceGroup: ${{ parameters.aksResourceGroup }}
+          subscriptionId: ${{ parameters.subscriptionId}}
+          aksName: ${{ parameters.aksName}}
+          buildAcr: ${{ parameters.buildAcr }}
+          valuesPath: ${{ parameters.valuesPath}}
+          agentPool: ${{ parameters.agentPool }}
+
+  - ${{ if eq(parameters.action, 'remove') }}:
+      - template: stages/remove-config.yaml
+        parameters:
+          serviceConnection: ${{ parameters.serviceConnection }}
+          environmentName: "${{ parameters.environmentName }}"
+          aksResourceGroup: ${{ parameters.aksResourceGroup }}
+          aksName: ${{ parameters.aksName}}
+          agentPool: ${{ parameters.agentPool }}
+          subscriptionId: ${{ parameters.subscriptionId}}

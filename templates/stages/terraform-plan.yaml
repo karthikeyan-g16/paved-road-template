@@ -1,0 +1,138 @@
+parameters:
+  - name: serviceConnection
+    type: string
+  - name: environmentName
+    type: string
+  - name: cloudProvider
+    type: string
+    default: "azure"
+    values:
+      - "azure"
+      - "gcp"
+  - name: subscriptionId
+    type: string
+    default: ""
+  - name: projectId
+    type: string
+    default: ""
+  - name: wifPool
+    type: string
+    default: ""
+  - name: wifProvider
+    type: string
+    default: ""
+  - name: serviceAccount
+    type: string
+    default: ""
+  - name: variableFile
+    type: string
+    default: ""
+  - name: additionalPlanArguments
+    type: string
+    default: " "
+  - name: terraformVersion
+    type: string
+    default: "1.14.0"
+  - name: artifactName
+    type: string
+    default: "pavedRoadArtifact"
+  - name: dependsOn
+    type: object
+    default: []
+  - name: condition
+    type: string
+    default: succeeded()
+  - name: agentPool
+    displayName: Agent Pool
+    type: string
+    default: CDaaSLinuxCloudNP
+    values:
+      - CDaaSLinuxCloudNP
+      - CDaaSLinuxCloudP
+      - LinuxVNextCloudNP
+  - name: action
+    type: string
+    values:
+      - Apply
+      - Destroy
+    default: Apply
+  - name: planCustomEnvVars
+    displayName: "Custom Environment Variables for Terraform Plan. E.g. env_var_name: 'value' (one key-value pair per line; leave empty if not needed)"
+    type: object
+    default: []
+  - name: stageIdentifier
+    displayName: "Stage Identifier"
+    type: string
+    default: ""
+
+stages:
+  - stage: plan_terraform_${{ replace(lower(parameters.environmentName), '-', '_') }}_${{ parameters.action }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}
+    dependsOn: ${{ parameters.dependsOn }}
+    condition: ${{ parameters.condition }}
+    displayName: Plan Terraform Resources ${{ parameters.environmentName }} ${{ parameters.stageIdentifier }}
+    variables:
+      planFile: $(System.DefaultWorkingDirectory)/out.tfplan
+      clientId: $[ stageDependencies.download_keyvault_secrets_${{ replace(lower(parameters.environmentName), '-', '_') }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}.download_keyvault_secrets_job.outputs['expose_credentials_task.clientId'] ]
+      clientSecret: $[ stageDependencies.download_keyvault_secrets_${{ replace(lower(parameters.environmentName), '-', '_') }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}.download_keyvault_secrets_job.outputs['expose_credentials_task.clientSecret'] ]
+      ${{ if eq(parameters.action, 'Destroy')}}:
+        planAdditionalArguments: '-destroy ${{ parameters.additionalPlanArguments }}'
+      ${{ else }}:
+        planAdditionalArguments: '${{ parameters.additionalPlanArguments }}'
+    jobs:
+      - template: steps/deployment.yaml
+        parameters:
+          environmentName: ${{ parameters.environmentName }}
+          jobName: Plan Terraform Resources ${{ parameters.environmentName }}
+          agentPool: ${{ parameters.agentPool }}
+          stageIdentifier: ${{ parameters.stageIdentifier }}
+          stepList:
+            - ${{ if eq(parameters.cloudProvider, 'gcp') }}:
+                - template: tasks/exchange-gcp-creds.yaml
+                  parameters:
+                    serviceConnection: ${{ parameters.serviceConnection }}
+                    wifPool: ${{ parameters.wifPool}}
+                    wifProvider: ${{ parameters.wifProvider}}
+                    serviceAccount: ${{ parameters.serviceAccount}}
+
+            - task: DownloadPipelineArtifact@2
+              displayName: Download Pipeline Artifact - Paved Road Modules
+              inputs:
+                buildType: "current"
+                artifactName: "${{ parameters.artifactName }}"
+                targetPath: "$(Pipeline.Workspace)/${{ parameters.artifactName }}"
+
+            - task: INGTerraformIaC@2
+              displayName: "Install terraform"
+              inputs:
+                serviceConnectionType: "oidcServiceConnection"
+                oidcServiceConnectionEndpoint: ${{ parameters.serviceConnection }}
+                action: "Install"
+                terraformVersion: ${{ parameters.terraformVersion }}
+
+            - task: INGTerraformIaC@2
+              displayName: Plan action for ${{ parameters.action }}
+              env:
+                TF_VAR_client_id: $(clientId)
+                TF_VAR_client_secret: $(clientSecret)
+                ${{ if eq(parameters.cloudProvider, 'azure') }}:
+                  ARM_SUBSCRIPTION_ID: ${{ parameters.subscriptionId }}
+                ${{ elseif eq(parameters.cloudProvider, 'gcp') }}:
+                  TF_VAR_project_id: ${{ parameters.projectId }}
+                  GOOGLE_OAUTH_ACCESS_TOKEN: $(GOOGLE_OAUTH_ACCESS_TOKEN)
+                  CLOUDSDK_AUTH_ACCESS_TOKEN: $(CLOUDSDK_AUTH_ACCESS_TOKEN)
+                ${{ each pair in parameters.planCustomEnvVars }}:
+                  ${{ pair.key }}: ${{ pair.value }}
+              inputs:
+                serviceConnectionType: "oidcServiceConnection"
+                oidcServiceConnectionEndpoint: ${{ parameters.serviceConnection }}
+                action: "Plan"
+                ${{if not(parameters.variableFile)}}:
+                  additionalArguments: ${{ variables.planAdditionalArguments }}
+                ${{ else }}:
+                  additionalArguments: -var-file=$(Pipeline.Workspace)/${{ parameters.artifactName }}/${{ parameters.variableFile }} ${{ variables.planAdditionalArguments }}
+                initBundleArtifactName: ${{ parameters.artifactName }}
+
+            - script: |
+                rm -rf ${{ variables.planFile }}
+              condition: always()
+              displayName: Delete plan file

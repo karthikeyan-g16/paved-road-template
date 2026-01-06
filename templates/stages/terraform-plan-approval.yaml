@@ -1,0 +1,32 @@
+parameters:
+  - name: environmentName
+    type: string
+  - name: PoEmail
+    type: string
+  - name: action
+    type: string
+    values:
+      - Apply
+      - Destroy
+    default: Apply
+  - name: stageIdentifier
+    displayName: "Stage Identifier"
+    type: string
+    default: ""
+
+stages:
+  - stage: validate_terraform_${{ replace(lower(parameters.environmentName), '-', '_') }}${{ replace(lower(parameters.stageIdentifier), '-', '_') }}
+    displayName: Manually approve the plan of Terraform Resources for ${{ parameters.environmentName }} ${{ parameters.stageIdentifier }}
+    jobs:
+      - job: waitForValidation
+        displayName: Wait for external validation
+        pool: server
+        timeoutInMinutes: 4320 # job times out in 3 days
+        steps:
+        - task: ManualValidation@1
+          timeoutInMinutes: 1440 # task times out in 1 day
+          inputs:
+            notifyUsers: |
+              ${{ parameters.PoEmail }}
+            instructions: 'Please validate the build configuration and resume'
+            onTimeout: 'reject'

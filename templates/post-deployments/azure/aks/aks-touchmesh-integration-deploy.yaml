@@ -1,0 +1,297 @@
+parameters:
+  - name: touchmeshImagesVersions
+    displayName: Images and versions of touchmesh components
+    type: object
+    default:
+      SniRouter:
+        version: '1.21.6.261'
+      ExternalDns:
+        version: '0.18.0'
+  - name: serviceConnection
+    type: string
+  - name: environmentName
+    type: string
+  - name: subscriptionId
+    displayName: Subscription Id
+    type: string
+  - name: aksResourceGroup
+    displayName: Resource group of your AKS
+    type: string
+  - name: aksName
+    type: string
+  - name: acrRuntimeName
+    type: string
+  - name: agentPool
+    displayName: Agent Pool
+    type: string
+    default: CDaaSLinuxCloudNP
+    values:
+      - CDaaSLinuxCloudNP
+      - CDaaSLinuxCloudP
+      - LinuxVNextCloudNP
+  - name: azurePrivateDns
+    type: string
+  - name: azurePrivateDnsRg
+    type: string
+  - name: workloadIdentityClientId
+    type: string
+  - name: allowedCidrRanges
+    displayName: Comma separated list of Allowed CIDR ranges
+    type: string
+  - name: helmCommand
+    displayName: Helm command
+    type: string
+    default: upgrade
+    values:
+      - upgrade
+      - uninstall
+
+stages:
+  - stage: build_aks_touchmesh_components
+    variables:
+      - template: ${{ variables['System.DefaultWorkingDirectory'] }}/templates/post-deployments/azure/aks/variables/touchmesh-vars.yaml
+    displayName: "Build AKS Touchmesh Components"
+    jobs:
+      - job: build_aks_touchmesh_components_job
+        displayName: "Build AKS Touchmesh Components Job"
+        variables:
+          privateDnsZone: ${{ parameters.azurePrivateDns }}
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: Docker@2
+            displayName: "Docker login"
+            inputs:
+              containerRegistry: ${{ variables.sourceBuildACR }}
+              command: 'login'
+
+          - ${{ each image in parameters.touchmeshImagesVersions }}:
+            - task: Bash@3
+              displayName: Pull ${{ variables[format('imageRepository{0}', image.key)] }}:${{ image.value.version }}
+              inputs:
+                targetType: inline
+                script: |
+                  ## Pull image from source
+                  docker pull ${{ variables[format('imageRepository{0}', image.key)] }}:${{ image.value.version }}
+
+            - task: Bash@3
+              displayName: Create variables
+              inputs:
+                targetType: inline
+                script: |
+                  # Set image name and version
+                  image_name="${{ image.key }}"
+                  image_version="${{ image.value.version }}"
+
+                  # Special handling for SniRouter: format version string as required
+                  if [[ "$image_name" == "SniRouter" ]]; then
+                    version_fixed="${image_version%.*}-${image_version##*.}"
+                    sniVersion=${{ image.version }} # Store original version for SniRouter
+                  else
+                    version_fixed="${image_version}"
+                  fi
+
+                  # Extract repository and package name for the image
+                  repo=${{ variables[format('imageRepository{0}', image.key)] }}
+                  package="${repo##*/}"
+
+                  # Set pipeline variables for use in later steps
+                  echo "##vso[task.setvariable variable=version]$version_fixed"
+                  echo "##vso[task.setvariable variable=package]$package"
+                  # Info: Output the processed version and package name for logging and debugging
+                  echo "[INFO] versions=$version_fixed"
+                  echo "[INFO] Packagename=$package"
+
+            - task: CDaaSHelmChart@1
+              displayName: CDaaSHelmChart Pull ${{ variables[format('helmChart{0}', image.key)] }}:${{ image.value.version }}
+              inputs:
+                acrEndpoint: ${{ variables.sourceBuildACR }}
+                chartCommand: 'pull'
+                chartNameAndTag: helm/$(package):$(version)
+
+            - bash: |
+                set -e
+                feed=${{ variables.packageFeed }}
+                package=$(package)-${{ image.value.version }}
+                # Retrieve the Organization Name
+                org_url="${SYSTEM_COLLECTIONURI}"
+                org_name=$(echo "$org_url" | sed -E 's|https://dev\.azure\.com/([^/]+)/.*|\1|')
+
+                response=$(curl -s -u :$SYSTEM_ACCESSTOKEN \
+                  "https://feeds.dev.azure.com/${org_name}/IngOne/_apis/packaging/Feeds/${feed}/Packages?includeAllVersions=true&packageNameQuery=${package}&protocol&Type=upack")
+                echo "API response for $PACKAGE:"
+                echo "$response"
+                latest_version=$(echo "$response" | jq -r '.value[0].versions[] | select(.isLatest==true) | .version')
+                echo "##vso[task.setvariable variable=latestVersion]$latest_version"
+                echo "##vso[task.setvariable variable=packageName]$package"
+                # Info: Output the latest package version and package name for logging and debugging
+                echo "[INFO] packageVersion=$latest_version"
+                echo "[INFO] Packagename=$package"
+                echo "[INFO] organization=$org_name"
+              displayName: "Get the Latest Scan Reports"
+              env:
+                SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+                SYSTEM_COLLECTIONURI: $(System.CollectionUri)
+
+            - task: UniversalPackages@0
+              displayName: "Download scan results"
+              inputs:
+                command: "download"
+                downloadDirectory: "$(Build.ArtifactStagingDirectory)/$(packageName)"
+                feedsToUse: "internal"
+                vstsFeed: "IngOne/${{ variables.packageFeed }}"
+                vstsFeedPackage: "$(packageName)"
+                vstsPackageVersion: "$(latestVersion)"
+
+            - bash: |
+                set -e
+                cd $(Build.ArtifactStagingDirectory)/$(packageName)
+                tar_files=( *.tar )
+                if [ ${#tar_files[@]} -eq 0 ]; then
+                  echo "No .tar files found to extract."
+                  exit 1
+                fi
+                for tarfile in "${tar_files[@]}"; do
+                  echo "Extracting $tarfile..."
+                  tar -xf "$tarfile"
+                done
+              displayName: "Extract downloaded packaged files"
+
+            - task: PublishBuildArtifacts@1
+              displayName: "Publish extracted contents"
+              inputs:
+                PathtoPublish: "$(Build.ArtifactStagingDirectory)/$(packageName)"
+                ArtifactName: "$(packageName)"
+                publishLocation: "Container"
+
+          - task: Bash@3
+            displayName: "Create values for SNI Router"
+            inputs:
+              targetType: inline
+              script: |
+                cat <<EOF > $(System.DefaultWorkingDirectory)/valuesSni.yaml
+                nginxConfig: |
+                  error_log  /var/log/nginx/error.log debug;
+                  pcre_jit on;
+                  thread_pool default threads=32 max_queue=65536;
+                  events {
+                    worker_connections  16384;
+                  }
+                  stream {
+                    ssl_preread on;
+                    allow ${{ parameters.allowedCidrRanges }};
+                    map_hash_bucket_size 128;
+                    map \$ssl_preread_server_name \$target_ip {
+                      "~([0-9]*)-([0-9]*)-([0-9]*)-([0-9]*)\\." "\$1.\$2.\$3.\$4";
+                      default \$ssl_preread_server_name;
+                    }
+                    server {
+                      listen 9443;
+                      proxy_connect_timeout 5s;
+                      proxy_timeout 1m;
+                      proxy_pass \$target_ip:9443;
+                    }
+                    server {
+                      listen 10080;
+                      proxy_connect_timeout 5s;
+                      proxy_timeout 1m;
+                      proxy_pass \$target_ip:10080;
+                    }
+                  }
+                EOF
+                echo "[INFO] valuesSni.yaml created at $(System.DefaultWorkingDirectory)/valuesSni.yaml"
+                echo "[INFO] Contents of valuesSni.yaml:"
+                cat $(System.DefaultWorkingDirectory)/valuesSni.yaml
+
+          - task: Bash@3
+            displayName: "Create values for External DNS"
+            inputs:
+              targetType: inline
+              script: |
+                cat <<EOF > $(System.DefaultWorkingDirectory)/valuesExternalDns.yaml
+                serviceAccount:
+                  labels:
+                    azure.workload.identity/use: "true"
+
+                podLabels:
+                  azure.workload.identity/use: "true"
+
+                secretConfiguration:
+                  data:
+                    azure.json: |
+                      {
+                        "tenantId": "587b6ea1-3db9-4fe1-a9d7-85d4c64ce5cc",
+                        "subscriptionId": "${{ parameters.subscriptionId }}",
+                        "resourceGroup": "$(privateDnsZone)",
+                        "useWorkloadIdentityExtension": true
+                      }
+                EOF
+                echo "[INFO] valuesExternalDns.yaml created at $(System.DefaultWorkingDirectory)/valuesExternalDns.yaml"
+                echo "[INFO] Contents of valuesExternalDns.yaml:"
+                cat $(System.DefaultWorkingDirectory)/valuesExternalDns.yaml
+
+          - task: PublishBuildArtifacts@1
+            displayName: "Publish artifacts"
+            inputs:
+              PathtoPublish: '$(System.DefaultWorkingDirectory)/'
+              ArtifactName: 'deployArtifacts'
+              publishLocation: 'Container'
+
+      - deployment: deploy_aks_touchmesh_components
+        dependsOn: build_aks_touchmesh_components_job
+        displayName: 'Deploy AKS Touchmesh components'
+        environment: ${{ parameters.environmentName }}
+        pool:
+          name: ${{ parameters.agentPool }}
+        variables:
+          resourceGroup: ${{ parameters.aksResourceGroup }}
+          aksName: ${{ parameters.aksName }}
+          clientID: ${{ parameters.workloadIdentityClientId }}
+          privateDnsZone: ${{ parameters.azurePrivateDns }}
+          privateDnsZoneRg: ${{ parameters.azurePrivateDnsRg }}
+          registry: ${{ parameters.acrRuntimeName }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: CDaaSContainerDeploy@5
+                  displayName: Install or Remove External DNS
+                  inputs:
+                    containerHostingPlatform: 'ichaServiceConnection'
+                    namespace: 'kube-system'
+                    armServiceEndpoint: ${{ parameters.serviceConnection }}
+                    subscriptionId: ${{ parameters.subscriptionId }}
+                    aksResourceGroup: $(resourceGroup)
+                    aksResourceName: $(aksName)
+                    buildAcrEndpoint: ${{ variables.sourceBuildACR }}
+                    acrRuntimeRegistryURL: $(registry).azurecr.io
+                    deploymentOrchestrator: 'helm'
+                    helmCommand: ${{ parameters.helmCommand }}
+                    ${{ if eq(parameters.helmCommand, 'upgrade') }}:
+                      helmArguments: 'external-dns $(Pipeline.Workspace)/deployArtifacts/external-dns'
+                    ${{ else }}:
+                      helmArguments: 'external-dns'
+                    helmValuesFile: '$(Pipeline.Workspace)/deployArtifacts/valuesExternalDns.yaml'
+                    overrideValues: 'fullnameOverride=external-dns,image.repository=${{ variables.imageRepositoryExternalDns }},image.tag=${{ parameters.touchmeshImagesVersions.ExternalDns.version }},image.pullPolicy=IfNotPresent,extraArgs[0]=--domain-filter=$(privateDnsZone),extraArgs[1]=--azure-resource-group=$(privateDnsZoneRg),extraArgs[2]=--azure-subscription-id=${{ parameters.subscriptionId }},extraArgs[3]=--fqdn-template=*.$(aksName).$(privateDnsZone),extraArgs[4]=--expose-internal-ipv6,sources[0]=node,registry=noop,provider.name=azure-private-dns,serviceAccount.annotations.azure\.workload\.identity/client-id=$(clientID),secretConfiguration.enabled=true,secretConfiguration.mountPath=/etc/kubernetes'
+                    debug: true
+
+                - task: CDaaSContainerDeploy@5
+                  displayName: Install or Remove SNI Router
+                  inputs:
+                    containerHostingPlatform: 'ichaServiceConnection'
+                    namespace: 'kube-system'
+                    armServiceEndpoint: ${{ parameters.serviceConnection }}
+                    subscriptionId: ${{ parameters.subscriptionId }}
+                    aksResourceGroup: $(resourceGroup)
+                    aksResourceName: $(aksName)
+                    buildAcrEndpoint: ${{ variables.sourceBuildACR }}
+                    acrRuntimeRegistryURL: $(registry).azurecr.io
+                    deploymentOrchestrator: 'helm'
+                    helmCommand: ${{ parameters.helmCommand }}
+                    ${{ if eq(parameters.helmCommand, 'upgrade') }}:
+                      helmArguments: 'sni-router $(Pipeline.Workspace)/deployArtifacts/sni-router'
+                    ${{ else }}:
+                      helmArguments: 'sni-router'
+                    helmValuesFile: '$(Pipeline.Workspace)/deployArtifacts/valuesSni.yaml'
+                    overrideValues: 'image.repository=${{ variables.imageRepositorySniRouter }},image.tag=${{ parameters.touchmeshImagesVersions.SniRouter.version }},image.pullPolicy=IfNotPresent'
+                    debug: true

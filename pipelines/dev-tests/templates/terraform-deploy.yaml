@@ -1,0 +1,149 @@
+trigger: none
+
+parameters:
+
+  - name: cloudProvider
+    type: string
+    default: azure
+    values:
+      - azure
+      - gcp
+  - name: queueing
+    displayName: Queueing
+    type: boolean
+    default: true
+
+resources:
+  repositories:
+  - repository: paved-road-templates
+    type: git
+    name: IngOne/P17031-paved-road-templates
+    ref: ${{ variables['Build.SourceBranch'] }}
+
+variables:
+  # general config
+  - name: serviceConnection
+    value: "P17031-Federated-NonProd"
+
+  - ${{ if eq(parameters.cloudProvider, 'azure') }}:
+    - name: environmentName
+      value: "P17031-log-workspace-we-uat-basic"
+  - ${{ else }}:
+    - name: environmentName
+      value: "P17031-gsm-weu3-uat-basic"
+
+  # terraform config
+  - name: sourceDir
+    value: "pipelines/dev-tests/terraform/${{ parameters.cloudProvider }}"
+  - name: variableFile
+    value: ""
+
+  # for azure cloudProvider
+  - name: IRGKeyVault
+    value: "P17031-nonprod-dev-kv"
+  - name: IRGKeyVaultServiceConnection
+    value: "P17031-KeyVault-SVC-NONPROD"
+  - name: subscriptionId
+    value: "a4f60baa-6903-4256-b3d6-7c4617d9f09e"
+
+  # for gcp cloudProvider
+  - name: projectId
+    value: "i-548c-h1pb6ihq-b0127m4w8ta62n"
+  - name: wifPool
+    value: "cdaas-managed-ids-nonprod"
+  - name: wifProvider
+    value: "ing-one"
+  - name: serviceAccount
+    value: "svc-p17031-n-cicd@ing-gcp-services-p.iam.gserviceaccount.com"
+
+stages:
+  - ${{ if eq(parameters.queueing, true) }}:
+      - template: templates/stages/pipeline-queue-tag.yaml@paved-road-templates
+        parameters:
+          pipelineDefinitionId: ${{ variables['System.DefinitionId'] }}
+          pipelineTag: ${{ variables.environmentName }}
+          timesleepInMinutes: 5
+
+  - template: templates/terraform-deploy.yaml@paved-road-templates
+    parameters:
+      action: "Apply"
+      serviceConnection: ${{ variables.serviceConnection }}
+      environmentName: ${{ variables.environmentName }}
+      sourceDir: ${{ variables.sourceDir }}
+      variableFile: ${{ variables.variableFile }}
+      IRGKeyVault: ${{ variables.IRGKeyVault }}
+      IRGKeyVaultServiceConnection: ${{ variables.IRGKeyVaultServiceConnection }}
+      insertProviders: true
+      generateInfraCost: true
+      cloudProvider: ${{ parameters.cloudProvider }}
+      subscriptionId: ${{ variables.subscriptionId }}
+      projectId: ${{ variables.projectId }}
+      wifPool: ${{ variables.wifPool }}
+      wifProvider: ${{ variables.wifProvider }}
+      serviceAccount: ${{ variables.serviceAccount }}
+      dependsOn:
+        - QueueTag
+      stageIdentifier: 1
+      artifactName: "pavedroad1"
+
+  - template: templates/stages/terraform-statelist.yaml@paved-road-templates
+    parameters:
+      serviceConnection: ${{ variables.serviceConnection }}
+      environmentName: ${{ variables.environmentName }}
+      artifactName: "pavedroad1"
+      dependsOn:
+        - apply_terraform_${{ replace(lower(variables.environmentName), '-', '_') }}_Apply1
+
+  - ${{ if eq(parameters.cloudProvider, 'azure') }}:
+    - template: templates/stages/terraform-staterm.yaml@paved-road-templates
+      parameters:
+        serviceConnection: ${{ variables.serviceConnection }}
+        environmentName: ${{ variables.environmentName }}
+        additionalArguments: ${{ variables.additionalArguments }}
+        artifactName: "pavedroad1"
+        removeEverything: true
+        dependsOn:
+          - statelist_terraform_${{ replace(lower(variables.environmentName), '-', '_') }}
+
+  - template: templates/terraform-deploy.yaml@paved-road-templates
+    parameters:
+      action: "Apply"
+      serviceConnection: ${{ variables.serviceConnection }}
+      environmentName: ${{ variables.environmentName }}
+      sourceDir: ${{ variables.sourceDir }}
+      variableFile: ${{ variables.variableFile }}
+      IRGKeyVault: ${{ variables.IRGKeyVault }}
+      IRGKeyVaultServiceConnection: ${{ variables.IRGKeyVaultServiceConnection }}
+      insertProviders: true
+      generateInfraCost: false
+      checkForExistingResources: true
+      cloudProvider: ${{ parameters.cloudProvider }}
+      subscriptionId: ${{ variables.subscriptionId }}
+      projectId: ${{ variables.projectId }}
+      wifPool: ${{ variables.wifPool }}
+      wifProvider: ${{ variables.wifProvider }}
+      serviceAccount: ${{ variables.serviceAccount }}
+      TFPlanApproval: true
+      dependsOn:
+        - ${{ if eq(parameters.cloudProvider, 'azure') }}:
+          - staterm_terraform_${{ replace(lower(variables.environmentName), '-', '_') }}
+        - statelist_terraform_${{ replace(lower(variables.environmentName), '-', '_') }}
+      # stageIdentifier: 2
+      artifactName: "pavedroad2"
+
+  - template: templates/stages/terraform-apply.yaml@paved-road-templates
+    parameters:
+      action: "Destroy"
+      serviceConnection: ${{ variables.serviceConnection }}
+      environmentName: ${{ variables.environmentName }}
+      artifactName: "pavedroad2"
+      subscriptionId: ${{ variables.subscriptionId }}
+      variableFile: ${{ variables.variableFile }}
+      cloudProvider: ${{ parameters.cloudProvider }}
+      projectId: ${{ variables.projectId }}
+      wifPool: ${{ variables.wifPool }}
+      wifProvider: ${{ variables.wifProvider }}
+      serviceAccount: ${{ variables.serviceAccount }}
+      dependsOn:
+        - apply_terraform_${{ replace(lower(variables.environmentName), '-', '_') }}_Apply
+      condition: always()

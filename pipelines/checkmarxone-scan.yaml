@@ -1,0 +1,26 @@
+trigger: none
+
+schedules:
+  - cron: '0 0 * * 1'
+    branches:
+      include:
+        - master
+    always: true
+
+jobs:
+  # https://theforge.ing.net/product/42426/documentation/latest/manual/docfeatures/CheckmarxOne.html
+  # additionalParams to cx can create: https://docs.checkmarx.com/en/34965-68643-scan.html#UUID-a0bb20d5-5182-3fb4-3da0-0e263344ffe7
+  # https://docs.checkmarx.com/en/34965-85519-excluding-files-from-scans.html
+  - job: CheckMarxOneScan
+    displayName: CheckMarxOne Scan
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+      - task: Checkmarx AST@3
+        displayName: CheckMarxOne Scan
+        inputs:
+          CheckmarxService: 'P17031-CheckmarxOne-SVC'
+          projectName: '$(Build.Repository.Name)'
+          branchName: '$(Build.SourceBranchName)'
+          tenantName: 'ING'
+          additionalParams: '--file-filter !not_used --iac-security-filter *'

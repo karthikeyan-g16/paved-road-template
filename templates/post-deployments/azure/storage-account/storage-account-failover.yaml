@@ -1,0 +1,60 @@
+parameters:
+  - name: serviceConnection
+    type: string
+    displayName: Azure Service Connection
+  - name: subscriptionId
+    type: string
+    displayName: Subscription ID
+  - name: environmentName
+    type: string
+    displayName: Environment Name
+  - name: storageAccountName
+    type: string
+    displayName: Storage Account Name
+  - name: resourceGroupName
+    type: string
+    displayName: Resource Group Name
+  - name: agentPool
+    type: string
+    displayName: Agent Pool
+    default: 'ubuntu-latest'
+  - name: dependsOn
+    type: object
+    default: []
+
+stages:
+  - stage: StorageAccountFailover_${{ replace(lower(parameters.environmentName), '-', '_') }}
+    displayName: "Storage Account Unplanned Failover (DR) - ${{ parameters.environmentName }}"
+    dependsOn: ${{ parameters.dependsOn }}
+    jobs:
+      - job: FailoverJob
+        displayName: "Trigger Storage Account Failover"
+        pool:
+          name: ${{ parameters.agentPool }}
+        steps:
+          - task: AzureCLI@2
+            name: trigger_storage_account_failover
+            displayName: "Trigger Storage Account Unplanned Failover (DR)"
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              visibleAzLogin: false
+              inlineScript: |
+                #!/bin/bash -x
+
+                # Set Subscription
+                az account set --subscription "${{ parameters.subscriptionId }}"
+
+                echo "Triggering unplanned failover for storage account: '${{ parameters.storageAccountName }}' in resource group: '${{ parameters.resourceGroupName }}'"
+
+                # Get the current geo-replication status
+                echo "Fetching current geo-replication status for storage account: '${{ parameters.storageAccountName }}'"
+                az storage account show --name "${{ parameters.storageAccountName }}" --resource-group "${{ parameters.resourceGroupName }}" --expand geoReplicationStats
+
+                # Trigger the failover
+                az storage account failover --name "${{ parameters.storageAccountName }}" --resource-group "${{ parameters.resourceGroupName }}" --yes
+
+                # Fetch the account type and active region again to confirm failover
+                echo "Fetching account type and primary location for storage account: '${{ parameters.storageAccountName }}'"
+                az storage account show --name "${{ parameters.storageAccountName }}" --resource-group "${{ parameters.resourceGroupName }}" --query "{accountType:sku.name, primaryLocation:primaryLocation}" --output table
